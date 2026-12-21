@@ -2,15 +2,40 @@
  * same logic as the apm_x86.dll DLL on Windows: KEY=value lines replaced, Shift-JIS comments kept). */
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "sa_host.h"
+
+static int sec_hdr_is(const char *l, const char *hdr) {
+    size_t hl = strlen(hdr);
+    if (strncmp(l, hdr, hl) != 0) return 0;
+    char c = l[hl];
+    return c == 0 || c == '\r' || c == '\n' || c == ' ' || c == '\t' || c == ';' || c == '#';
+}
+static int write_file_atomic(const char *path, const char *buf, size_t len) {
+    char tmp[1280];
+    int tk = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (tk <= 0 || (size_t)tk >= sizeof tmp) return 0;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); return 0; }
+    size_t wr = fwrite(buf, 1, len, f);
+    int ferr = ferror(f);
+    int fc = fclose(f);
+    if (wr == len && !ferr && fc == 0 && rename(tmp, path) == 0) return 1;
+    unlink(tmp);
+    return 0;
+}
 
 static char *slurp(const char *path, long *n) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL;
     fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
     char *b = malloc((size_t)*n + 1); if (fread(b, 1, (size_t)*n, f) != (size_t)*n) {} fclose(f); b[*n] = 0; return b;
 }
-/* gamepad buttons chosen in the launcher (XInput no. 1-14) for: Shot, Power-up, Semi-auto, Blow, Pause, Reset */
+/* gamepad buttons chosen in the launcher (XInput no. 1-16) for: Shot, Power-up, Semi-auto, Blow, Pause, Reset */
+const int SA_PADMAP_DEFAULTS[6] = { 11, 12, 13, 14, 6, 0 };
 int sa_padmap[6] = { 11, 12, 13, 14, 6, 0 };
+int sa_pad_start = 5;
 static const char *padkeys[6] = { "BUTTON_01", "BUTTON_02", "BUTTON_03", "BUTTON_04", "BUTTON_PAUSE", "BUTTON_RESET" };
 /* values fixed in config.txt: the game reads each function from a cabinet button (no. = Input_isOn - 1) */
 static const char *fixkeys[10] = { "BUTTON_UP", "BUTTON_DOWN", "BUTTON_LEFT", "BUTTON_RIGHT", "BUTTON_01", "BUTTON_02", "BUTTON_03", "BUTTON_04", "BUTTON_PAUSE", "BUTTON_RESET" };
@@ -25,21 +50,41 @@ typedef struct { char k[64]; char v[96]; } kv;
 static int kv_find(kv *a, int n, const char *k) { for (int i = 0; i < n; i++) if (!strcmp(a[i].k, k)) return i; return -1; }
 static int is_button(const char *k) { return !strncmp(k, "BUTTON_", 7); }
 static void trimv(char *v) { size_t l = strlen(v); while (l && (v[l - 1] == ' ' || v[l - 1] == '\t' || v[l - 1] == '\r')) v[--l] = 0; }
+void sa_config_save_padmap(void) {
+    sa_ini_kv kvs[7];
+    for (int i = 0; i < 6; i++) { kvs[i].key = padkeys[i]; kvs[i].val = sa_padmap[i]; }
+    kvs[6].key = "BUTTON_START_PAD"; kvs[6].val = sa_pad_start;
+    sa_ini_set_ints("config", kvs, 7);
+}
 #define MAXKV 256
 void config_sync(void) {
-    long ni, nc; char *ini = slurp("aleste.ini", &ni);
+    long ni, nc;
+    const char *ini_p = sa_ini_path();
+    char cfg_read[1200]; sa_read_path("config.txt", cfg_read, sizeof cfg_read);
+    const char *cfg_write = sa_cfg_path();
+    char *ini = slurp(ini_p, &ni);
     if (!ini) { ini = malloc(1); ini[0] = 0; ni = 0; }
-    char *cfg = slurp("config.txt", &nc); if (!cfg) { free(ini); return; }
+    int seeded = 0;
+    char *cfg = slurp(cfg_read, &nc);
+    if (!cfg) {
+        char seed[1200]; sa_read_path("windata/resource/data/config.txt", seed, sizeof seed);
+        cfg = slurp(seed, &nc);
+        seeded = 1;
+    }
+    if (!cfg) { free(ini); return; }
     static kv A[MAXKV], S[MAXKV], C[MAXKV]; int na = 0, ns = 0, nC = 0;
     /* aleste.ini: [config] and [config.sync]; pad keys go to sa_padmap */
     { char *cp = strdup(ini); int sec = 0;
       for (char *l = strtok(cp, "\r\n"); l; l = strtok(NULL, "\r\n")) {
         while (*l == ' ' || *l == '\t') l++;
-        if (*l == '[') { sec = !strncmp(l, "[config]", 8) ? 1 : !strncmp(l, "[config.sync]", 13) ? 2 : 0; continue; }
+        if (*l == '[') { sec = sec_hdr_is(l, "[config]") ? 1 : sec_hdr_is(l, "[config.sync]") ? 2 : 0; continue; }
         if (!sec || *l == ';' || *l == '#') continue;
         char *eq = strchr(l, '='); if (!eq) continue; *eq = 0; char *v = eq + 1; trimv(v); trimv(l);
-        if (sec == 1) { for (int i = 0; i < 6; i++) if (!strcmp(l, padkeys[i])) sa_padmap[i] = atoi(v);
-                        if (!is_button(l) && na < MAXKV) { snprintf(A[na].k, 64, "%s", l); snprintf(A[na].v, 96, "%s", v); na++; } }
+        if (sec == 1) {
+            for (int i = 0; i < 6; i++) if (!strcmp(l, padkeys[i])) sa_padmap[i] = atoi(v);
+            if (!strcmp(l, "BUTTON_START_PAD")) sa_pad_start = atoi(v);
+            if (!is_button(l) && na < MAXKV) { snprintf(A[na].k, 64, "%s", l); snprintf(A[na].v, 96, "%s", v); na++; }
+        }
         else if (ns < MAXKV) { snprintf(S[ns].k, 64, "%s", l); snprintf(S[ns].v, 96, "%s", v); ns++; }
       }
       free(cp); }
@@ -70,7 +115,7 @@ void config_sync(void) {
         for (char *p = ini; *p; ) {
             char *e = p; while (*e && *e != '\n') e++; char *n = *e ? e + 1 : e;
             char *l = p; while (l < e && (*l == ' ' || *l == '\t')) l++;
-            if (*l == '[') sec = !strncmp(l, "[config]", 8) ? 1 : !strncmp(l, "[config.sync]", 13) ? 2 : 0;
+            if (*l == '[') sec = sec_hdr_is(l, "[config]") ? 1 : sec_hdr_is(l, "[config.sync]") ? 2 : 0;
             int keep = sec == 0 || (sec == 1 && (l == e || *l == ';' || *l == '#' || *l == '[' || is_button(l)));
             if (sec == 1 && *l == '[') keep = 1;
             if (sec == 2) keep = 0;
@@ -80,7 +125,7 @@ void config_sync(void) {
         }
         if (!wrote) { o += (size_t)sprintf(out + o, "[config]\r\n"); for (int i = 0; i < na; i++) o += (size_t)sprintf(out + o, "%s=%s\r\n", A[i].k, A[i].v); }
         o += (size_t)sprintf(out + o, "[config.sync]\r\n"); for (int i = 0; i < na; i++) o += (size_t)sprintf(out + o, "%s=%s\r\n", A[i].k, A[i].v);
-        FILE *f = fopen("aleste.ini", "wb"); if (f) { fwrite(out, 1, o, f); fclose(f); }
+        write_file_atomic(ini_p, out, o);
         free(out);
     }
     /* config.txt: launcher values + fixed button numbers */
@@ -111,6 +156,8 @@ void config_sync(void) {
         if (*e == '\n') out[o++] = '\n', e++;
         p = e;
     }
-    if (changed) { FILE *f = fopen("config.txt", "wb"); if (f) { fwrite(out, 1, o, f); fclose(f); sa_log("config.txt updated from aleste.ini (launcher)"); } }
+    if (changed || seeded) {
+        if (write_file_atomic(cfg_write, out, o)) sa_log("config.txt %s from aleste.ini (launcher)", seeded ? "created" : "updated");
+    }
     free(out); free(cfg); free(ini);
 }

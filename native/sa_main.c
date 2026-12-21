@@ -14,14 +14,19 @@ static void on_usr1(int s) { (void)s; imports_report(); }
 static void on_term(int s) { (void)s; _exit(130); }
 
 int main(int argc, char **argv) {
-    const char *dir = ".";
+    const char *dir = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-v")) sa_verbose = 1; else if (!strcmp(argv[i], "-vv")) sa_verbose = 2; else dir = argv[i];
+        if (!strcmp(argv[i], "-v")) sa_verbose = 1;
+        else if (!strcmp(argv[i], "-vv")) sa_verbose = 2;
+        else if (!strncmp(argv[i], "-psn_", 5)) continue; /* Finder launch token */
+        else dir = argv[i];
     }
+    sa_paths_init(dir);
     sa_log("Senjin Aleste native - version %s", SALE_VERSION_FULL);
-    if (chdir(dir)) sa_fatal("game folder not found: %s", dir);
-    snprintf(sa_game_dir, sizeof sa_game_dir, "%s", dir);
+    sa_log("paths: game=\"%s\" data=\"%s\" cache=\"%s\" ffmpeg=\"%s\"", sa_game_dir, sa_data_dir, sa_cache_dir, sa_ffmpeg_bin);
+    if (chdir(sa_game_dir)) sa_fatal("game folder not found: %s", sa_game_dir);
     { void config_sync(void); config_sync(); }
+    sa_ux_load();
     mem_init();
     k32_register(); ole_register(); user32_register(); misc_register(); d3d9_register(); bcrypt_register(); dinput_register(); gdi_register();
     uint32_t entry = pe_load("senxin_aleste_apm3.exe");

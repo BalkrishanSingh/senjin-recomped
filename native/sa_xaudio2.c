@@ -128,13 +128,15 @@ static float adpcm_sample(voice *v, const xbuf *b, uint32_t f, int c) {
 static struct { uint64_t h; uint32_t bytes, frames, ch; int16_t *pcm; int refs; uint64_t use; } WC[MAXW];
 static pthread_mutex_t wlk = PTHREAD_MUTEX_INITIALIZER; static uint64_t wclock; static size_t wtotal;
 static uint64_t fnv(const uint8_t *p, uint32_t n, uint64_t h) { for (uint32_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
+#include <limits.h>
 static void cache_dir(char *d, size_t n) {
-    const char *x = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    if (x && *x) snprintf(d, n, "%s/senjin_aleste", x); else snprintf(d, n, "%s/.cache/senjin_aleste", home ? home : "/tmp");
-    mkdir(d, 0755); size_t l = strlen(d); snprintf(d + l, n - l, "/xwma"); mkdir(d, 0755);
+    const char *base = sa_cache_dir[0] ? sa_cache_dir : "/tmp/senjin_aleste";
+    mkdir(base, 0755);
+    snprintf(d, n, "%s/xwma", base);
+    mkdir(d, 0755);
 }
 static int16_t *ffmpeg_decode(const voice *v, uint32_t data, uint32_t bytes, uint32_t tbl, uint32_t cnt, uint64_t h, uint32_t *frames) {
-    char dir[512], in[600], out[600]; cache_dir(dir, sizeof dir);
+    char dir[PATH_MAX], in[PATH_MAX], out[PATH_MAX]; cache_dir(dir, sizeof dir);
     snprintf(out, sizeof out, "%s/%016llx.s16", dir, (unsigned long long)h);
     FILE *f = fopen(out, "rb");
     if (!f) {
@@ -144,12 +146,13 @@ static int16_t *ffmpeg_decode(const voice *v, uint32_t data, uint32_t bytes, uin
         fwrite("RIFF", 1, 4, w); fwrite(&riff, 4, 1, w); fwrite("XWMAfmt ", 1, 8, w); fwrite(&fl, 4, 1, w); fwrite(v->wfx, 1, fl, w);
         uint32_t dn = 4 * cnt; fwrite("dpds", 1, 4, w); fwrite(&dn, 4, 1, w); fwrite(MEM + tbl, 4, cnt, w);
         fwrite("data", 1, 4, w); fwrite(&bytes, 4, 1, w); fwrite(MEM + data, 1, bytes, w); fclose(w);
-        char tmp[620]; snprintf(tmp, sizeof tmp, "%s.part", out);
-        char *argv[] = { "ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "xwma", "-i", in, "-f", "s16le", "-acodec", "pcm_s16le", tmp, NULL };
+        char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s.part", out);
+        char *ff = sa_ffmpeg_bin[0] ? sa_ffmpeg_bin : "ffmpeg";
+        char *argv[] = { ff, "-v", "error", "-nostdin", "-y", "-f", "xwma", "-i", in, "-f", "s16le", "-acodec", "pcm_s16le", tmp, NULL };
         extern char **environ; pid_t pid; int st = -1;
-        if (posix_spawnp(&pid, "ffmpeg", NULL, NULL, argv, environ) == 0) waitpid(pid, &st, 0);
+        if (posix_spawnp(&pid, ff, NULL, NULL, argv, environ) == 0) waitpid(pid, &st, 0);
         remove(in);
-        if (st != 0) { static int warned; if (!warned++) sa_log("XAudio2: xWMA decoding failed (ffmpeg missing?): sound muted"); remove(tmp); return NULL; }
+        if (st != 0) { static int warned; if (!warned++) sa_log("XAudio2: xWMA decoding failed (ffmpeg=%s): sound muted", ff); remove(tmp); return NULL; }
         rename(tmp, out); f = fopen(out, "rb"); if (!f) return NULL;
     }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);

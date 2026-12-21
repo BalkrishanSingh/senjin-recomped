@@ -3,6 +3,10 @@
 #include <string.h>
 #include <SDL2/SDL.h>
 #include "sa_host.h"
+#ifdef __APPLE__
+void sa_mac_setup(SDL_Window *win);
+void sa_mac_on_window_shown(void);
+#endif
 
 extern void call_ind(uint32_t);
 void PostQuit(void);
@@ -52,16 +56,27 @@ static void CreateWindowExA_(void) {
     snprintf(o->title, sizeof o->title, "%s", title);
     uint32_t hw = HWND_BASE + 4u * (uint32_t)k;
     if (!sa_window) {
-        o->sdl = SDL_CreateWindow("Senjin Aleste", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, o->w, o->h, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
+        Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE;
+#ifdef __APPLE__
+        flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#endif
+        o->sdl = SDL_CreateWindow("Senjin Aleste", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, o->w, o->h, flags);
         sa_window = o->sdl;
         if (!o->sdl) sa_log("SDL_CreateWindow: %s", SDL_GetError());
+#ifdef __APPLE__
+        else sa_mac_setup(o->sdl);
+#endif
     }
     if (sa_verbose) sa_log("CreateWindowExA(\"%s\", %dx%d) -> 0x%x", title, o->w, o->h, hw);
     uint32_t cs = g_alloc(48, 1); wr32(cs, ARG(11)); wr32(cs + 20, (uint32_t)o->w); wr32(cs + 16, (uint32_t)o->h);
     send(hw, 0x0081, 0, cs); send(hw, 0x0001, 0, cs);     /* WM_NCCREATE, WM_CREATE */
     gh_free(cs);
     if (o->style & 0x10000000u) {                          /* WS_VISIBLE: shown and activated as on Windows */
-        o->visible = 1; if (o->sdl) SDL_ShowWindow(o->sdl);
+        o->visible = 1; if (o->sdl) { SDL_ShowWindow(o->sdl);
+#ifdef __APPLE__
+            sa_mac_on_window_shown();
+#endif
+        }
         send(hw, 0x0018, 1, 0); post(hw, 0x0006, 1, 0); post(hw, 0x0007, 0, 0);   /* WM_SHOWWINDOW, WM_ACTIVATE, WM_SETFOCUS */
     }
     RET_STD(12, hw);
@@ -71,7 +86,14 @@ static void ShowWindow_(void) {
     uint32_t hw = ARG(0), cmd = ARG(1); win *w = wget(hw);
     if (w) {
         int was = w->visible; w->visible = cmd != 0;
-        if (w->sdl) { if (w->visible) SDL_ShowWindow(w->sdl); else SDL_HideWindow(w->sdl); }
+        if (w->sdl) {
+            if (w->visible) {
+                SDL_ShowWindow(w->sdl);
+#ifdef __APPLE__
+                sa_mac_on_window_shown();
+#endif
+            } else SDL_HideWindow(w->sdl);
+        }
         if (w->visible && !was) { send(hw, 0x0018, 1, 0); post(hw, 0x0006, 1, 0); post(hw, 0x0007, 0, 0); }  /* WM_SHOWWINDOW, WM_ACTIVATE, WM_SETFOCUS */
     }
     RET_STD(2, 1);
@@ -105,6 +127,108 @@ static int vk_of(SDL_Keycode k) {
 }
 uint8_t sa_keys[256];                       /* keyboard state (GetAsyncKeyState, inputs) */
 uint8_t sa_scan[SDL_NUM_SCANCODES];         /* physical keys (cabinet inputs: same places on every layout) */
+void sa_clear_inputs(void) { memset(sa_keys, 0, sizeof sa_keys); memset(sa_scan, 0, sizeof sa_scan); }
+static int sdl_btn_to_pad_code(int b) {
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: return 1;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return 2;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return 3;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return 4;
+    case SDL_CONTROLLER_BUTTON_START: return 5;
+    case SDL_CONTROLLER_BUTTON_BACK: return 6;
+    case SDL_CONTROLLER_BUTTON_LEFTSTICK: return 7;
+    case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return 8;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return 9;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return 10;
+    case SDL_CONTROLLER_BUTTON_A: return 11;
+    case SDL_CONTROLLER_BUTTON_B: return 12;
+    case SDL_CONTROLLER_BUTTON_X: return 13;
+    case SDL_CONTROLLER_BUTTON_Y: return 14;
+    default: return 0;
+    }
+}
+static int handle_event_common(const SDL_Event *e, uint32_t *m, uint32_t *wp, uint32_t *lp) {
+    *m = 0; *wp = 0; *lp = 0;
+    switch (e->type) {
+    case SDL_QUIT:
+        sa_request_quit(0);
+        return 0;
+    case SDL_MOUSEMOTION:
+        sa_cursor_on_mouse();
+        return 0;
+#ifdef __APPLE__
+    case SDL_CONTROLLERBUTTONDOWN:
+        if (sa_input_capturing) {
+            int code = sdl_btn_to_pad_code(e->cbutton.button);
+            if (code) sa_mac_on_pad_button(code);
+        }
+        return 0;
+    case SDL_CONTROLLERAXISMOTION:
+        if (sa_input_capturing && e->caxis.value > 16384) {
+            if (e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) sa_mac_on_pad_button(15);
+            else if (e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) sa_mac_on_pad_button(16);
+        }
+        return 0;
+    case SDL_JOYBUTTONDOWN:
+        if (sa_input_capturing && !SDL_IsGameController(e->jbutton.which)) {
+            static const int jcodes[8] = { 11, 13, 12, 14, 9, 10, 6, 5 };
+            if (e->jbutton.button < 8) sa_mac_on_pad_button(jcodes[e->jbutton.button]);
+        }
+        return 0;
+#endif
+    case SDL_KEYDOWN: case SDL_KEYUP: {
+        if (sa_input_capturing) return 0;
+#ifdef __APPLE__
+        if (e->type == SDL_KEYDOWN && (e->key.keysym.mod & KMOD_GUI)) {
+            /* Cmd shortcuts are handled by the AppKit menu bar; never leak keydown to game */
+            return 0;
+        }
+#endif
+        if (e->type == SDL_KEYDOWN && e->key.keysym.sym == SDLK_RETURN && (e->key.keysym.mod & KMOD_ALT)) {
+            sa_video_toggle_fullscreen();
+            return 0;
+        }
+        if (e->key.keysym.scancode < SDL_NUM_SCANCODES) sa_scan[e->key.keysym.scancode] = (e->type == SDL_KEYDOWN);
+        int vk = vk_of(e->key.keysym.sym);
+        if (!vk) return 0;
+        sa_keys[vk] = (e->type == SDL_KEYDOWN);
+        if (e->type == SDL_KEYDOWN && vk != 0x1B && vk != 0x76 && vk != 0x77 && vk != 0x78 && vk != 0x7A) sa_cursor_on_input();
+        *m = e->type == SDL_KEYDOWN ? 0x0100 : 0x0101;
+        *wp = (uint32_t)vk;
+        *lp = 1 | (e->key.keysym.scancode << 16) | (e->type == SDL_KEYUP ? 0xC0000000u : 0);
+        return 1;
+    }
+    case SDL_WINDOWEVENT:
+        if (e->window.event == SDL_WINDOWEVENT_CLOSE) {
+            sa_request_quit(0);
+        } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+            sa_cursor_set_focus(1);
+#ifndef __APPLE__
+            sa_focus_gained();
+#endif
+            *m = 0x0006; *wp = 1;
+            return 1;
+        } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            sa_clear_inputs();
+            sa_cursor_set_focus(0);
+#ifndef __APPLE__
+            sa_focus_lost();
+#endif
+            *m = 0x0006; *wp = 0;
+            return 1;
+        } else if (e->window.event == SDL_WINDOWEVENT_LEAVE) {
+            sa_cursor_on_mouse();
+        } else if (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            if (sa_window) {
+                int lw = 0, lh = 0; SDL_GetWindowSize(sa_window, &lw, &lh);
+                win *gw = wget(HWND_BASE);
+                if (gw && lw > 0 && lh > 0) { gw->w = lw; gw->h = lh; }
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
 static int next_msg(uint32_t msgp, int remove) {
     if (quit_posted) { memset(MEM + msgp, 0, 28); wr32(msgp + 4, 0x0012); if (remove) quit_posted = 0; return 1; }
     if (pq_r != pq_w) {
@@ -113,36 +237,20 @@ static int next_msg(uint32_t msgp, int remove) {
     }
     SDL_Event e;
     while (remove ? SDL_PollEvent(&e) : SDL_PeepEvents(&e, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) > 0) {
-        uint32_t hw = HWND_BASE, m = 0, wp = 0, lp = 0;
-        switch (e.type) {
-        case SDL_QUIT: m = 0x0010; break;                                   /* WM_CLOSE */
-        case SDL_KEYDOWN: case SDL_KEYUP: {
-            if (e.key.keysym.scancode < SDL_NUM_SCANCODES) sa_scan[e.key.keysym.scancode] = e.type == SDL_KEYDOWN;
-            int vk = vk_of(e.key.keysym.sym); if (!vk) break;
-            sa_keys[vk] = e.type == SDL_KEYDOWN;
-            m = e.type == SDL_KEYDOWN ? 0x0100 : 0x0101; wp = (uint32_t)vk; lp = 1 | (e.key.keysym.scancode << 16) | (e.type == SDL_KEYUP ? 0xC0000000u : 0);
-            break; }
-        case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) { m = 0x0006; wp = 1; }   /* WM_ACTIVATE */
-            else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) { m = 0x0006; wp = 0; }
-            break;
-        }
-        if (!m) { if (!remove) SDL_PollEvent(&e); continue; }
-        wr32(msgp, hw); wr32(msgp + 4, m); wr32(msgp + 8, wp); wr32(msgp + 12, lp); wr32(msgp + 16, SDL_GetTicks());
+        uint32_t m = 0, wp = 0, lp = 0;
+        if (!handle_event_common(&e, &m, &wp, &lp)) { if (!remove) SDL_PollEvent(&e); continue; }
+        wr32(msgp, HWND_BASE); wr32(msgp + 4, m); wr32(msgp + 8, wp); wr32(msgp + 12, lp); wr32(msgp + 16, SDL_GetTicks());
         return 1;
     }
     return 0;
 }
-/* pause loop (sa_d3d9.c): keyboard state only; returns 1 when the window is being closed (event left for the game) */
-int sa_pump_events(void) {
+/* pause loop (sa_d3d9.c): pumps SDL events through the shared handler */
+void sa_pump_events(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_QUIT) { SDL_PushEvent(&e); return 1; }
-        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
-            if (e.key.keysym.scancode < SDL_NUM_SCANCODES) sa_scan[e.key.keysym.scancode] = e.type == SDL_KEYDOWN;
-            int vk = vk_of(e.key.keysym.sym); if (vk) sa_keys[vk] = e.type == SDL_KEYDOWN; }
+        uint32_t m = 0, wp = 0, lp = 0;
+        (void)handle_event_common(&e, &m, &wp, &lp);
     }
-    return 0;
 }
 static void PeekMessageA_(void) { RET_STD(5, next_msg(ARG(0), ARG(4) & 1)); }
 static void TranslateMessage_(void) { RET_STD(1, 0); }
@@ -191,8 +299,24 @@ static void GetWindowTextW_(void) { win *w = wget(ARG(0)); uint32_t b = ARG(1), 
 /* ---- misc ---- */
 static void LoadIconA_(void) { RET_STD(2, 0x20001); }
 static void LoadCursorA_(void) { RET_STD(2, 0x20002); }
-static int cursor_count;
-static void ShowCursor_(void) { cursor_count += ARG(0) ? 1 : -1; SDL_ShowCursor(cursor_count >= 0); RET_STD(1, (uint32_t)cursor_count); }
+static int cursor_count, cursor_auto_hidden, cursor_focused = 1;
+static void cursor_apply(void) {
+    int want = (cursor_count >= 0) && (!cursor_auto_hidden || !cursor_focused || sa_is_paused());
+    SDL_ShowCursor(want ? SDL_ENABLE : SDL_DISABLE);
+}
+static void ShowCursor_(void) { cursor_count += ARG(0) ? 1 : -1; cursor_apply(); RET_STD(1, (uint32_t)cursor_count); }
+void sa_cursor_on_input(void) {
+    if (!cursor_focused || sa_is_paused()) return;
+    if (!cursor_auto_hidden) { cursor_auto_hidden = 1; cursor_apply(); }
+}
+void sa_cursor_on_mouse(void) {
+    if (cursor_auto_hidden) { cursor_auto_hidden = 0; cursor_apply(); }
+}
+void sa_cursor_set_focus(int focused) {
+    cursor_focused = focused;
+    if (!focused) cursor_auto_hidden = 0;
+    cursor_apply();
+}
 static void SetTimer_(void) { RET_STD(4, ARG(1) ? ARG(1) : 1); }
 static void KillTimer_(void) { RET_STD(2, 1); }
 static void MessageBoxA_(void) { sa_log("MessageBox [%s] %s", ARG(2) ? g_str(ARG(2)) : "", ARG(1) ? g_str(ARG(1)) : ""); RET_STD(4, 1); }
@@ -227,6 +351,16 @@ static const imp_def defs[] = {
 };
 void user32_register(void) {
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* Ctrl+C / kill: immediate exit (sa_main.c) */
+#ifdef __APPLE__
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1");
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0"); /* we manage quit via sa_request_quit */
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER)) sa_log("SDL_Init: %s", SDL_GetError());
+    SDL_DisableScreenSaver();
     imp_register(defs);
 }

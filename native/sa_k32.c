@@ -6,6 +6,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <time.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <dirent.h>
@@ -23,7 +24,7 @@ typedef struct {
     int manual, signaled; int count, max;      /* event / semaphore */
     pthread_t owner; int owner_set, rec;       /* mutex */
     FILE *fp;                                  /* file */
-    DIR *dir; char pat[256], dpath[1024];      /* search */
+    DIR *dir; char pat[256], dpath[PATH_MAX], alt_dpath[PATH_MAX]; int in_alt; /* search */
     uint32_t start, param, tid; int done; uint32_t exitcode; pthread_t th;   /* thread */
 } hobj;
 #define HBASE 0x100u
@@ -81,12 +82,17 @@ static int h_close(uint32_t h) {
 }
 
 /* ================= paths: the game uses Windows paths relative to the game folder ================= */
-static void host_path(const char *w, char *out, int n) {
-    int k = 0;
-    if (w[0] && w[1] == ':') w += 2;            /* the cabinet's "W:\" -> current folder */
-    if (*w == '\\' || *w == '/') { w++; }
-    for (; *w && k < n - 1; w++) out[k++] = (*w == '\\') ? '/' : *w;
-    out[k] = 0;
+static void win_to_rel(const char *w, char *rel, size_t n) {
+    size_t k = 0;
+    if (w[0] && w[1] == ':') w += 2;            /* the cabinet's "W:\" -> relative */
+    if (*w == '\\' || *w == '/') w++;
+    for (; *w && k + 1 < n; w++) rel[k++] = (*w == '\\') ? '/' : *w;
+    rel[k] = 0;
+}
+static void host_path(const char *w, char *out, int n, int for_write) {
+    char rel[1024]; win_to_rel(w, rel, sizeof rel);
+    if (for_write) sa_write_path(rel, out, (size_t)n);
+    else sa_read_path(rel, out, (size_t)n);
     /* case insensitivity: kept as is; the game's files are lowercase */
 }
 
@@ -395,10 +401,20 @@ static void FileTimeToLocalFileTime_(void) { wr32(ARG(1), rd32(ARG(0))); wr32(AR
 static void SystemTimeToTzSpecificLocalTime_(void) { memcpy(MEM + ARG(2), MEM + ARG(1), 16); RET_STD(3, 1); }
 
 /* ================= files ================= */
+static int access_file_exists(const char *p);
+static void copy_file_if_exists(const char *src, const char *dst);
 static void open_file(const char *wpath, uint32_t access, uint32_t disp, int nargs) {
-    char p[1024]; host_path(wpath, p, sizeof p);
+    char p[1200]; int wr = (access & 0x40000000u) != 0;
+    host_path(wpath, p, sizeof p, wr);
+    if (wr) {
+        /* seed read-only game file into writable data dir on OPEN_EXISTING/OPEN_ALWAYS */
+        if (access_file_exists(p) == 0 && disp != 1 && disp != 2) {
+            char src[1200]; host_path(wpath, src, sizeof src, 0);
+            if (strcmp(src, p) != 0) copy_file_if_exists(src, p);
+        }
+    }
     const char *mode = "rb";
-    if (access & 0x40000000u) {           /* GENERIC_WRITE */
+    if (wr) {                             /* GENERIC_WRITE */
         if (disp == 2 || disp == 1) mode = (access & 0x80000000u) ? "w+b" : "wb";        /* CREATE_ALWAYS / CREATE_NEW */
         else if (disp == 4) { FILE *t = fopen(p, "ab"); if (t) fclose(t); mode = "r+b"; }  /* OPEN_ALWAYS */
         else mode = "r+b";
@@ -450,10 +466,30 @@ static void GetFileInformationByHandle_(void) {
     if (o && o->fp) { wr32(p, 0x80); wr32(p + 36, (uint32_t)fsize(o->fp)); wr32(p + 40, 1); }
     RET_STD(2, o && o->fp);
 }
-static void w2h(uint32_t w, char *out) { char b[1024]; g_wstr_to_utf8(w, b, sizeof b); host_path(b, out, 1024); }
-static void CreateDirectoryW_(void) { char p[1024]; w2h(ARG(0), p); RET_STD(2, mkdir(p, 0777) == 0 || errno == EEXIST); }
-static void RemoveDirectoryW_(void) { char p[1024]; w2h(ARG(0), p); RET_STD(1, rmdir(p) == 0); }
-static void DeleteFileW_(void) { char p[1024]; w2h(ARG(0), p); RET_STD(1, unlink(p) == 0); }
+static int access_file_exists(const char *p) { return access(p, F_OK) == 0; }
+static void copy_file_if_exists(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb"); if (!in) return;
+    char tmp[PATH_MAX];
+    int tk = snprintf(tmp, sizeof tmp, "%s.XXXXXX", dst);
+    if (tk <= 0 || (size_t)tk >= sizeof tmp) { fclose(in); return; }
+    int fd = mkstemp(tmp);
+    if (fd < 0) { fclose(in); return; }
+    FILE *out = fdopen(fd, "wb");
+    if (!out) { close(fd); unlink(tmp); fclose(in); return; }
+    char buf[8192]; size_t r; int ok = 1;
+    while ((r = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) { ok = 0; break; }
+    }
+    if (ferror(in) || ferror(out)) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    fclose(in);
+    if (ok && rename(tmp, dst) == 0) return;
+    unlink(tmp);
+}
+static void w2h(uint32_t w, char *out, size_t n, int for_write) { char b[1024]; g_wstr_to_utf8(w, b, sizeof b); host_path(b, out, (int)n, for_write); }
+static void CreateDirectoryW_(void) { char p[1200]; w2h(ARG(0), p, sizeof p, 1); RET_STD(2, mkdir(p, 0777) == 0 || errno == EEXIST); }
+static void RemoveDirectoryW_(void) { char p[1200]; w2h(ARG(0), p, sizeof p, 1); RET_STD(1, rmdir(p) == 0); }
+static void DeleteFileW_(void) { char p[1200]; w2h(ARG(0), p, sizeof p, 1); RET_STD(1, unlink(p) == 0); }
 static void GetDriveTypeW_(void) { RET_STD(1, 3); }
 static void GetFullPathNameW_(void) {
     uint32_t src = ARG(0), n = ARG(1), buf = ARG(2); uint32_t k = 0;
@@ -466,27 +502,70 @@ static void GetCurrentDirectoryW_(void) { uint32_t n = ARG(0), b = ARG(1); if (n
 static void SetCurrentDirectoryA_(void) { RET_STD(1, 1); }
 static void SetCurrentDirectoryW_(void) { RET_STD(1, 1); }
 /* file search: FindFirstFileExW(name, level, WIN32_FIND_DATAW*, ...) */
+#include <limits.h>
 static int find_next(hobj *o, uint32_t fd) {
     struct dirent *e;
-    while ((e = readdir(o->dir))) {
-        if (fnmatch(o->pat, e->d_name, FNM_CASEFOLD)) continue;
-        char full[1400]; snprintf(full, sizeof full, "%s/%s", o->dpath, e->d_name); struct stat st; stat(full, &st);
-        memset(MEM + fd, 0, 592);
-        wr32(fd, S_ISDIR(st.st_mode) ? 0x10 : 0x80); wr32(fd + 32, (uint32_t)st.st_size);
-        static _Thread_local uint32_t wb, wcap;   /* one conversion buffer per thread, reused across calls */
-        uint32_t w = g_wstrdup_reuse(&wb, &wcap, e->d_name); uint32_t k = 0; while (rd16(w + 2 * k) && k < 259) { wr16(fd + 44 + 2 * k, rd16(w + 2 * k)); k++; }
-        return 1;
+    for (;;) {
+        while (o->dir && (e = readdir(o->dir))) {
+            if (fnmatch(o->pat, e->d_name, FNM_CASEFOLD)) continue;
+            if (o->in_alt && o->alt_dpath[0]) {
+                /* Skip entries already served from primary data_dir */
+                char dup[PATH_MAX];
+                if (snprintf(dup, sizeof dup, "%s/%s", o->alt_dpath, e->d_name) < (int)sizeof dup && access(dup, F_OK) == 0) continue;
+            }
+            char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->dpath, e->d_name); struct stat st; stat(full, &st);
+            memset(MEM + fd, 0, 592);
+            wr32(fd, S_ISDIR(st.st_mode) ? 0x10 : 0x80); wr32(fd + 32, (uint32_t)st.st_size);
+            static _Thread_local uint32_t wb, wcap;   /* one conversion buffer per thread, reused across calls */
+            uint32_t w = g_wstrdup_reuse(&wb, &wcap, e->d_name); uint32_t k = 0; while (rd16(w + 2 * k) && k < 259) { wr16(fd + 44 + 2 * k, rd16(w + 2 * k)); k++; }
+            return 1;
+        }
+        if (o->dir) { closedir(o->dir); o->dir = NULL; }
+        if (!o->in_alt && o->alt_dpath[0]) {
+            char next_dir[PATH_MAX];
+            snprintf(next_dir, sizeof next_dir, "%s", o->alt_dpath);
+            snprintf(o->alt_dpath, sizeof o->alt_dpath, "%s", o->dpath); /* remembers primary dir for dedup */
+            snprintf(o->dpath, sizeof o->dpath, "%s", next_dir);
+            o->in_alt = 1;
+            o->dir = opendir(o->dpath);
+            continue;
+        }
+        return 0;
     }
-    return 0;
 }
+/* Merge data_dir (priority) and game_dir entries for wildcard searches. */
 static void FindFirstFileExW_(void) {
-    char p[1024]; w2h(ARG(0), p);
-    char *sl = strrchr(p, '/'); hobj tmp = { 0 };
-    if (sl) { *sl = 0; snprintf(tmp.dpath, sizeof tmp.dpath, "%s", p[0] ? p : "."); snprintf(tmp.pat, sizeof tmp.pat, "%s", sl + 1); }
-    else { strcpy(tmp.dpath, "."); snprintf(tmp.pat, sizeof tmp.pat, "%s", p); }
-    DIR *d = opendir(tmp.dpath);
-    if (!d) { last_error = 2; RET_STD(6, 0xFFFFFFFFu); return; }
-    uint32_t h = h_new(H_FIND); hobj *o = h_get(h); o->dir = d; strcpy(o->dpath, tmp.dpath); strcpy(o->pat, tmp.pat);
+    char b[1024], rel[1024]; g_wstr_to_utf8(ARG(0), b, sizeof b);
+    win_to_rel(b, rel, sizeof rel);
+    char p0[PATH_MAX], p1[PATH_MAX], d0[PATH_MAX], d1[PATH_MAX], pat[256];
+    snprintf(p0, sizeof p0, "%s/%s", sa_data_dir, rel);
+    snprintf(p1, sizeof p1, "%s/%s", sa_game_dir, rel);
+    char *s0 = strrchr(p0, '/');
+    if (s0) { *s0 = 0; snprintf(d0, sizeof d0, "%s", p0[0] ? p0 : "."); snprintf(pat, sizeof pat, "%s", s0 + 1); }
+    else { snprintf(d0, sizeof d0, "."); snprintf(pat, sizeof pat, "%s", p0); }
+    char *s1 = strrchr(p1, '/');
+    if (s1) { *s1 = 0; snprintf(d1, sizeof d1, "%s", p1[0] ? p1 : "."); }
+    else snprintf(d1, sizeof d1, ".");
+
+    DIR *dir0 = opendir(d0);
+    int diff = strcmp(d0, d1) != 0;
+    DIR *dir1 = diff ? opendir(d1) : NULL;
+    if (!dir0 && !dir1) { last_error = 2; RET_STD(6, 0xFFFFFFFFu); return; }
+
+    uint32_t h = h_new(H_FIND); hobj *o = h_get(h);
+    snprintf(o->pat, sizeof o->pat, "%s", pat);
+    if (dir0) {
+        o->dir = dir0;
+        snprintf(o->dpath, sizeof o->dpath, "%s", d0);
+        if (dir1) { closedir(dir1); snprintf(o->alt_dpath, sizeof o->alt_dpath, "%s", d1); }
+        else o->alt_dpath[0] = 0;
+        o->in_alt = 0;
+    } else {
+        o->dir = dir1;
+        snprintf(o->dpath, sizeof o->dpath, "%s", d1);
+        o->alt_dpath[0] = 0;
+        o->in_alt = 1;
+    }
     if (!find_next(o, ARG(2))) { h_close(h); last_error = 2; RET_STD(6, 0xFFFFFFFFu); return; }
     RET_STD(6, h);
 }
@@ -495,7 +574,7 @@ static void FindClose_(void) { h_close(ARG(0)); RET_STD(1, 1); }
 static void GetPrivateProfileStringA_(void) {
     /* reading a game .ini (section, key, default, buffer, size, file) */
     const char *sec = g_str(ARG(0)), *key = g_str(ARG(1)), *def = ARG(2) ? g_str(ARG(2)) : "";
-    uint32_t out = ARG(3), n = ARG(4); char path[1024]; host_path(g_str(ARG(5)), path, sizeof path);
+    uint32_t out = ARG(3), n = ARG(4); char path[1200]; host_path(g_str(ARG(5)), path, sizeof path, 0);
     char val[1024]; snprintf(val, sizeof val, "%s", def);
     FILE *f = fopen(path, "rb");
     if (f && sec && key) {

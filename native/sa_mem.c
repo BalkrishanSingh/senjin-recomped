@@ -11,10 +11,15 @@
 
 int sa_verbose = 0;
 void sa_log(const char *fmt, ...) {
-    va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr);
+    char buf[2048];
+    va_list a; va_start(a, fmt); vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
+    sa_log_write(buf, 0);
 }
 void sa_fatal(const char *fmt, ...) {
-    va_list a; va_start(a, fmt); fprintf(stderr, "FATAL: "); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); exit(1);
+    char buf[2048];
+    va_list a; va_start(a, fmt); vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
+    sa_log_write(buf, 1);
+    exit(1);
 }
 
 void mem_init(void) {

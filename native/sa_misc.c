@@ -14,17 +14,20 @@
 #include "sa_host.h"
 
 /* ---------- SHELL32 ---------- */
-static void mkdir_p(char *p) { for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0777); *s = '/'; } mkdir(p, 0777); }
+static void mkdir_p(char *p) { for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; } mkdir(p, 0755); }
 static void SHCreateDirectoryExW_(void) {
-    char b[1024], p[1024]; g_wstr_to_utf8(ARG(1), b, sizeof b); int k = 0; const char *s = b;
-    if (s[0] && s[1] == ':') s += 2; if (*s == '\\') s++;
-    for (; *s && k < 1023; s++) p[k++] = *s == '\\' ? '/' : *s; p[k] = 0; if (k) mkdir_p(p);
+    char b[1024], rel[1024], p[1280]; g_wstr_to_utf8(ARG(1), b, sizeof b); int k = 0; const char *s = b;
+    if (s[0] && s[1] == ':') s += 2; if (*s == '\\' || *s == '/') s++;
+    for (; *s && k < (int)sizeof(rel) - 1; s++) rel[k++] = *s == '\\' ? '/' : *s;
+    rel[k] = 0;
+    if (k) { sa_write_path(rel, p, sizeof p); if (p[0]) mkdir_p(p); }
     RET_STD(3, 0);
 }
-static void SHGetSpecialFolderPathW_(void) {     /* "AppData" folder -> the game's userdata subfolder */
+static void SHGetSpecialFolderPathW_(void) {     /* "AppData" folder -> writable data dir's userdata subfolder */
     static uint32_t w; if (!w) w = g_wstrdup("W:\\userdata");   /* allocated once */
     uint32_t b = ARG(1), k = 0; while (rd16(w + 2 * k)) { wr16(b + 2 * k, rd16(w + 2 * k)); k++; } wr16(b + 2 * k, 0);
-    mkdir("userdata", 0777); RET_STD(4, 1);
+    char p[1280]; sa_write_path("userdata", p, sizeof p); if (p[0]) mkdir_p(p);
+    RET_STD(4, 1);
 }
 /* ---------- WINMM ---------- */
 static void timeGetTime_(void) { RET_STD(0, (uint32_t)(sa_clock_ns() / 1000000u)); }
@@ -134,7 +137,8 @@ static int pad_state(uint32_t *btn, int16_t ax[4], uint8_t *lt, uint8_t *rt) {
     if (!init) {
         init = 1; vpad = getenv("SA_VPAD") != NULL;
         const char *e = getenv("SA_PADNET"); if (e && atoi(e) > 0) { pthread_t t; pthread_create(&t, NULL, netpad_main, (void *)(intptr_t)atoi(e)); }
-        int n = SDL_GameControllerAddMappingsFromFile("gamecontrollerdb.txt"); if (n > 0) sa_log("gamecontrollerdb.txt: %d mappings", n);
+        char gcdb[1200]; sa_read_path("gamecontrollerdb.txt", gcdb, sizeof gcdb);
+        int n = SDL_GameControllerAddMappingsFromFile(gcdb); if (n > 0) sa_log("gamecontrollerdb.txt: %d mappings (%s)", n, gcdb);
     }
     if (netpad.on && !vpad) { *btn = netpad.b; for (int i = 0; i < 4; i++) ax[i] = netpad.ax[i]; *lt = netpad.lt; *rt = netpad.rt; return 1; }
     vpad_feed();
@@ -203,13 +207,116 @@ void sa_pause_set(int on) {
     }
     sa_log("pause: %s", on ? "on" : "off");
 }
-int sa_pause_button(void) {
-    extern uint8_t sa_keys[256]; extern int sa_padmap[6];
+/* ---------- customizable keyboard bindings (SDL_Scancode, 2 slots per action) ---------- */
+volatile int sa_input_capturing;
+int sa_keybinds[SA_ACT_N][2];
+static const char *KEY_NAMES[SA_ACT_N] = {
+    "UP", "DOWN", "LEFT", "RIGHT", "START", "SHOT", "POWERUP", "RAPID", "BLOW", "PAUSE", "RESET"
+};
+static const int KEY_DEFAULTS[SA_ACT_N][2] = {
+    { SDL_SCANCODE_UP, SDL_SCANCODE_W },
+    { SDL_SCANCODE_DOWN, SDL_SCANCODE_S },
+    { SDL_SCANCODE_LEFT, SDL_SCANCODE_A },
+    { SDL_SCANCODE_RIGHT, SDL_SCANCODE_D },
+    { SDL_SCANCODE_RETURN, 0 },
+    { SDL_SCANCODE_Z, SDL_SCANCODE_J },
+    { SDL_SCANCODE_X, SDL_SCANCODE_K },
+    { SDL_SCANCODE_C, SDL_SCANCODE_L },
+    { SDL_SCANCODE_V, SDL_SCANCODE_I },
+    { SDL_SCANCODE_P, SDL_SCANCODE_PAUSE },
+    { 0, 0 },
+};
+void sa_keys_reset_defaults(void) {
+    for (int i = 0; i < SA_ACT_N; i++) {
+        sa_keybinds[i][0] = KEY_DEFAULTS[i][0];
+        sa_keybinds[i][1] = KEY_DEFAULTS[i][1];
+    }
+}
+void sa_keys_load(void) {
+    sa_keys_reset_defaults();
+    for (int i = 0; i < SA_ACT_N; i++) {
+        char k1[32], k2[32];
+        snprintf(k1, sizeof k1, "%s_1", KEY_NAMES[i]);
+        snprintf(k2, sizeof k2, "%s_2", KEY_NAMES[i]);
+        int v1 = sa_ini_get_int("keys", k1, -1);
+        int v2 = sa_ini_get_int("keys", k2, -1);
+        if (v1 >= 0 && v1 < SDL_NUM_SCANCODES) sa_keybinds[i][0] = v1;
+        if (v2 >= 0 && v2 < SDL_NUM_SCANCODES) sa_keybinds[i][1] = v2;
+    }
+}
+void sa_keys_save(void) {
+    char names[SA_ACT_N * 2][32];
+    sa_ini_kv kvs[SA_ACT_N * 2];
+    for (int i = 0; i < SA_ACT_N; i++) {
+        snprintf(names[2 * i], 32, "%s_1", KEY_NAMES[i]);
+        snprintf(names[2 * i + 1], 32, "%s_2", KEY_NAMES[i]);
+        kvs[2 * i].key = names[2 * i]; kvs[2 * i].val = sa_keybinds[i][0];
+        kvs[2 * i + 1].key = names[2 * i + 1]; kvs[2 * i + 1].val = sa_keybinds[i][1];
+    }
+    sa_ini_set_ints("keys", kvs, SA_ACT_N * 2);
+}
+static int pad_bit_of(int code, uint32_t b, uint8_t lt, uint8_t rt) {
     static const uint16_t xb[15] = { 0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x1000, 0x2000, 0x4000, 0x8000 };
+    if (code >= 1 && code <= 14) return (b & xb[code]) != 0;
+    if (code == 15) return lt > 128;
+    if (code == 16) return rt > 128;
+    return 0;
+}
+int sa_pad_poll_pressed_mask(void) {
+    uint32_t b = 0; int16_t ax[4] = { 0 }; uint8_t lt = 0, rt = 0;
+    if (!pad_state(&b, ax, &lt, &rt)) return 0;
+    int mask = 0;
+    for (int c = 1; c <= 16; c++) if (pad_bit_of(c, b, lt, rt)) mask |= (1 << c);
+    return mask;
+}
+const char *sa_pad_code_name(int code) {
+    static const char *names[17] = {
+        "—", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right",
+        "Start / Options", "Back / Share", "L3", "R3",
+        "LB / L1", "RB / R1", "A / Cross", "B / Circle",
+        "X / Square", "Y / Triangle", "LT / L2", "RT / R2"
+    };
+    return (code >= 0 && code <= 16) ? names[code] : "—";
+}
+static int key_action_down(int act, const uint8_t *scan) {
+    for (int s = 0; s < 2; s++) {
+        int sc = sa_keybinds[act][s];
+        if (sc <= 0 || sc >= SDL_NUM_SCANCODES) continue;
+        if (!scan[sc]) continue;
+        if (sc == SDL_SCANCODE_RETURN && (SDL_GetModState() & KMOD_ALT)) continue; /* Alt+Enter = fullscreen */
+        return 1;
+    }
+    return 0;
+}
+/* Single shared Esc edge detector so resuming from Pause with Esc cannot immediately re-pause. */
+static uint8_t esc_was;
+void sa_esc_reset(void) { esc_was = 0; }
+int sa_esc_handle(int in_pause) {
+    extern uint8_t sa_keys[256];
+    uint8_t now = sa_input_capturing ? 0 : sa_keys[0x1B];
+    int edge = now && !esc_was;
+    esc_was = now;
+    if (!edge) return 0;
+    if (sa_ux_get_esc_mode() == 1) {
+        sa_request_quit(0);
+        return 0;
+    }
+    if (sa_video_get_fullscreen()) {
+        sa_video_toggle_fullscreen();
+        return 0;
+    }
+    if (in_pause) return 1;
+    sa_request_pause_toggle();
+    return 0;
+}
+
+int sa_pause_button(void) {
+    if (sa_input_capturing) return 0;
+    extern int sa_padmap[6];
     extern uint8_t sa_scan[];
-    if (sa_scan[SDL_SCANCODE_P] || sa_keys[0x13]) return 1;   /* P: physical key */
+    if (key_action_down(SA_ACT_PAUSE, sa_scan)) return 1;
     uint32_t b; int16_t ax[4]; uint8_t lt, rt; int x = sa_padmap[4];
-    return x >= 1 && x <= 14 && pad_state(&b, ax, &lt, &rt) && (b & xb[x]);
+    return x >= 1 && x <= 16 && pad_state(&b, ax, &lt, &rt) && pad_bit_of(x, b, lt, rt);
 }
 
 /* ---------- D3DX: math (4x4 float matrices, row-major) ---------- */
@@ -266,29 +373,30 @@ static uint32_t apm_cur, apm_prev; static int apm_exit;
 static uint32_t wstr(const char *s) { return g_wstrdup(s); }
 static void apm_poll(void) {
     apm_prev = apm_cur; apm_cur = 0; uint32_t b; int16_t ax[4]; uint8_t lt, rt;
-    static const uint16_t xb[15] = { 0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x1000, 0x2000, 0x4000, 0x8000 };
+    if (sa_input_capturing) return;
 #define PRESS(n) (apm_cur |= 1u << ((n) + 1))
     /* Cabinet inputs (Input_isOn(n+1)): 1-4 D-pad, 5 Start, 6-13 buttons 1 to 8 ("決定 : ボタン1" = 6).
      * The game reads Shot / Power-up / Semi-auto / Blow / Pause / Reset from cabinet buttons 1 to 6 (config.txt fixed
-     * by sa_config.c); the launcher chooses which gamepad button triggers each function (pad_map). */
+     * by sa_config.c); Settings chooses which gamepad button / keyboard key triggers each action. */
     extern int sa_padmap[6];
+    extern int sa_pad_start;
     if (pad_state(&b, ax, &lt, &rt)) {
-        if (b & 1) PRESS(1); if (b & 2) PRESS(2); if (b & 4) PRESS(3); if (b & 8) PRESS(4); if (b & 0x10) PRESS(5);
-        for (int f = 0; f < 6; f++) { int x = sa_padmap[f]; if (f != 4 && x >= 1 && x <= 14 && (b & xb[x])) PRESS(6 + f); }   /* f 4 = Pause: handled by the port */
+        if (b || lt > 128 || rt > 128 || abs(ax[0]) > 16000 || abs(ax[1]) > 16000) sa_cursor_on_input();
+        if (b & 1) PRESS(1); if (b & 2) PRESS(2); if (b & 4) PRESS(3); if (b & 8) PRESS(4);
+        if (pad_bit_of(sa_pad_start, b, lt, rt)) PRESS(5);
+        for (int f = 0; f < 6; f++) { int x = sa_padmap[f]; if (f != 4 && x >= 1 && x <= 16 && pad_bit_of(x, b, lt, rt)) PRESS(6 + f); }   /* f 4 = Pause: handled by the port */
         /* left stick = D-pad (same directions) */
         if (ax[1] > 16000) PRESS(1); if (ax[1] < -16000) PRESS(2); if (ax[0] < -16000) PRESS(3); if (ax[0] > 16000) PRESS(4);
     }
-    /* keyboard (both layouts active together): arrows or W A S D = D-pad, Enter = Start,
-     * Z X C V or J K L I = Shot / Power-up / Semi-auto / Blow, P = Pause, Esc = quit.
-     * Letters are PHYSICAL keys (QWERTY positions, SDL scancodes): same places on AZERTY, QWERTZ... */
-    static const struct { int vk, n; } km[] = { { 0x0D, 5 }, { 0x26, 1 }, { 0x28, 2 }, { 0x25, 3 }, { 0x27, 4 } };
-    static const struct { int sc, n; } ks[] = { { SDL_SCANCODE_W, 1 }, { SDL_SCANCODE_S, 2 }, { SDL_SCANCODE_A, 3 }, { SDL_SCANCODE_D, 4 },
-        { SDL_SCANCODE_Z, 6 }, { SDL_SCANCODE_X, 7 }, { SDL_SCANCODE_C, 8 }, { SDL_SCANCODE_V, 9 },
-        { SDL_SCANCODE_J, 6 }, { SDL_SCANCODE_K, 7 }, { SDL_SCANCODE_L, 8 }, { SDL_SCANCODE_I, 9 } };   /* P = pause of the port (sa_pause_button) */
     extern uint8_t sa_scan[];
-    for (unsigned k = 0; k < sizeof km / sizeof *km; k++) if (sa_keys[km[k].vk] && !(km[k].vk == 0x0D && sa_keys[0x12])) PRESS(km[k].n);   /* Alt+Enter = fullscreen, not Start */
-    for (unsigned k = 0; k < sizeof ks / sizeof *ks; k++) if (sa_scan[ks[k].sc]) PRESS(ks[k].n);
-    if (sa_keys[0x1B]) apm_exit = 1;
+    static const struct { int act, n; } act_cab[] = {
+        { SA_ACT_UP, 1 }, { SA_ACT_DOWN, 2 }, { SA_ACT_LEFT, 3 }, { SA_ACT_RIGHT, 4 },
+        { SA_ACT_START, 5 }, { SA_ACT_SHOT, 6 }, { SA_ACT_POWERUP, 7 }, { SA_ACT_RAPID, 8 },
+        { SA_ACT_BLOW, 9 }, { SA_ACT_RESET, 11 }
+    };
+    for (unsigned k = 0; k < sizeof act_cab / sizeof *act_cab; k++) {
+        if (key_action_down(act_cab[k].act, sa_scan)) { PRESS(act_cab[k].n); sa_cursor_on_input(); }
+    }
     static int kt = -1; if (kt < 0) kt = getenv("SA_KEYTEST") != NULL;
     if (kt) for (int f = 0; f < 12; f++) if (sa_keys[0x70 + f]) PRESS(3 + f);
     if (kt && apm_cur != apm_prev) fprintf(stderr, "APM inputs: %04x\n", (unsigned)apm_cur);   /* test: input trace */   /* test: F1..F12 -> no. 3..14 */               /* Esc: the game quits (Core_isExitNeeded) */
@@ -312,16 +420,11 @@ static void getTimeToClosingTime(void) { if (ARG(0)) wr32(ARG(0), 0xFFFFFFFFu); 
  * shown (the last attract frame stays, then KEY CONFIG fades in) and sounds started meanwhile are dropped.
  * Safety: at most 240 frames. [apm] aime=1 keeps the original screens. */
 uint32_t sa_game_frame;                            /* Core_execute calls (one per game frame) */
-static int aime_on = -1, start_win, start_n;
+static int start_win, start_n;
 int sa_start_dbg;                                   /* SA_FRAMEDUMP: frames after the transition */
 static uint32_t start_prev;
-static void aime_cfg(void) {
-    if (aime_on >= 0) return;
-    aime_on = 1; FILE *f = fopen("aleste.ini", "rb"); char l[256]; int sec = 0;
-    if (f) { while (fgets(l, sizeof l, f)) { if (l[0] == '[') sec = !strncmp(l, "[apm]", 5); else if (sec && !strncmp(l, "aime=", 5)) aime_on = atoi(l + 5) == 0; } fclose(f); }
-}
 int sa_start_hidden(void) {                         /* called once per presented frame: 1 = do not show it */
-    aime_cfg(); if (!aime_on) return 0;
+    if (sa_ux_get_aime()) return 0;
     uint32_t st = rd32(0x8efa30);
     if (!start_win && start_prev == 0 && st == 1) { start_win = 1; start_n = 0; wr32(0x104c3e4, 0xFFFFFFFFu); sa_log("start: Aime / title transition hidden"); }
     start_prev = st;
@@ -331,10 +434,8 @@ int sa_start_hidden(void) {                         /* called once per presented
 }
 int sa_start_mute(void) { return start_win && rd32(0x104c3e4) == 0xFFFFFFFFu; }   /* XAudio2 Start: drop the sound */
 static void aime_skip(void) {
-    static int on = -1, phase;
-    if (on < 0) { on = 1; FILE *f = fopen("aleste.ini", "rb"); char l[256]; int sec = 0;
-        if (f) { while (fgets(l, sizeof l, f)) { if (l[0] == '[') sec = !strncmp(l, "[apm]", 5); else if (sec && !strncmp(l, "aime=", 5)) on = atoi(l + 5) == 0; } fclose(f); } }
-    if (!on) return;
+    static int phase;
+    if (sa_ux_get_aime()) return;
     uint32_t st = rd32(0x8efa30);
     if (st != 2 && st != 0xf) { phase = 0; return; }
     wr32(0x8efa28, st == 2 ? 1 : 0);                       /* "without Aime" / "start" */

@@ -68,7 +68,7 @@ static void ft_open(void) {
     char file[1024] = ""; int index = 0;
     const char *env = getenv("SA_FONT"); if (env && *env) snprintf(file, sizeof file, "%s", env);
     if (!*file && FcInit()) {
-        static const char *fam[] = { "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAGothic", "TakaoGothic", "VL Gothic", "Source Han Sans JP", NULL };
+        static const char *fam[] = { "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAGothic", "TakaoGothic", "VL Gothic", "Source Han Sans JP", NULL };
         for (int i = 0; fam[i] && !*file; i++) {
             FcPattern *p = FcNameParse((const FcChar8 *)fam[i]); FcConfigSubstitute(NULL, p, FcMatchPattern); FcDefaultSubstitute(p);
             FcResult r; FcPattern *m = FcFontMatch(NULL, p, &r); FcChar8 *fn = NULL, *got = NULL;

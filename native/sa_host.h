@@ -19,6 +19,85 @@
 extern int sa_verbose;
 void sa_log(const char *fmt, ...);
 void sa_fatal(const char *fmt, ...);
+void sa_log_write(const char *line, int fatal);
+
+/* ---- paths & INI (sa_paths.c) ---- */
+extern char sa_data_dir[1024], sa_cache_dir[1024], sa_log_dir[1024], sa_ffmpeg_bin[1024];
+typedef struct { const char *key; int val; } sa_ini_kv;
+void sa_paths_init(const char *cli_dir);
+void sa_log_open(void);
+const char *sa_ini_path(void);
+const char *sa_cfg_path(void);
+void sa_read_path(const char *rel, char *out, size_t n);
+void sa_write_path(const char *rel, char *out, size_t n);
+int sa_ini_get_int(const char *sec_name, const char *key, int def);
+void sa_ini_set_int(const char *sec_name, const char *key, int val);
+void sa_ini_set_ints(const char *sec_name, const sa_ini_kv *kvs, int count);
+
+/* ---- macOS / video UX controls ---- */
+enum {
+    SA_ACT_UP = 0, SA_ACT_DOWN, SA_ACT_LEFT, SA_ACT_RIGHT,
+    SA_ACT_START, SA_ACT_SHOT, SA_ACT_POWERUP, SA_ACT_RAPID,
+    SA_ACT_BLOW, SA_ACT_PAUSE, SA_ACT_RESET, SA_ACT_N
+};
+extern const int SA_PADMAP_DEFAULTS[6];
+extern int sa_padmap[6];
+extern int sa_pad_start;
+extern int sa_keybinds[SA_ACT_N][2];
+extern volatile int sa_input_capturing;
+void sa_config_save_padmap(void);
+void sa_keys_load(void);
+void sa_keys_save(void);
+void sa_keys_reset_defaults(void);
+int sa_pad_poll_pressed_mask(void);
+const char *sa_pad_code_name(int code);
+void sa_clear_inputs(void);
+void sa_esc_reset(void);
+int sa_esc_handle(int in_pause);
+int sa_video_get_crt(void);
+void sa_video_set_crt(int lvl);
+int sa_video_get_nobezel(void);
+void sa_video_set_nobezel(int on);
+int sa_video_get_tate(void);
+void sa_video_set_tate(int on);
+int sa_video_get_tate_dir(void);
+void sa_video_set_tate_dir(int dir);
+int sa_video_get_latency(void);
+void sa_video_set_latency(int lat);
+int sa_video_get_intscale(void);
+void sa_video_set_intscale(int on);
+int sa_video_get_scale(void);
+void sa_video_set_scale(int pct);
+int sa_video_get_fullscreen(void);
+void sa_video_set_fullscreen(int on, int from_os);
+void sa_video_toggle_fullscreen(void);
+void sa_video_redraw(void);
+void sa_request_pause_toggle(void);
+void sa_request_quit(int force);
+int sa_is_paused(void);
+void sa_cursor_on_input(void);
+void sa_cursor_on_mouse(void);
+void sa_cursor_set_focus(int focused);
+int sa_ux_get_esc_mode(void);
+void sa_ux_set_esc_mode(int mode);
+int sa_ux_get_confirm_quit(void);
+void sa_ux_set_confirm_quit(int on);
+int sa_ux_get_auto_pause(void);
+void sa_ux_set_auto_pause(int on);
+int sa_ux_get_aime(void);
+void sa_ux_set_aime(int on);
+void sa_ux_load(void);
+void sa_poll_host_actions(void);
+void sa_focus_lost(void);
+void sa_focus_gained(void);
+#ifdef __APPLE__
+void sa_mac_toggle_fullscreen(void);
+void sa_mac_update_menu(void);
+int sa_mac_confirm_quit(void);
+int sa_mac_is_fullscreen(void);
+int sa_mac_is_game_key(void);
+void sa_mac_on_pad_button(int code);
+#endif
 
 /* ---- game memory ---- */
 void mem_init(void);

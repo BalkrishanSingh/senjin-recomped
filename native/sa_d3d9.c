@@ -3,14 +3,31 @@
  * native imports "D3D9!Interface::Method". Rendering: GL textures, render targets = FBOs (stored "top to bottom"
  * like D3D: row 0 is at the top), SM 2.0 shaders translated to GLSL (sa_d3dsm.c), minimal fixed pipeline.
  * This is not emulation: it is a native implementation of the API, as DXVK/wined3d do. */
-#define GL_GLEXT_PROTOTYPES
+#ifdef __APPLE__
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <pthread.h>
 #include <string.h>
+#include <math.h>
+#include <SDL2/SDL.h>
+#include <OpenGL/gl3.h>
+#include <OpenGL/gl3ext.h>
+#ifndef GL_MIRROR_CLAMP_TO_EDGE
+#define GL_MIRROR_CLAMP_TO_EDGE 0x8743
+#endif
+#else
+#define GL_GLEXT_PROTOTYPES
+#include <stdlib.h>
+#include <stdatomic.h>
+#include <time.h>
+#include <pthread.h>
+#include <string.h>
+#include <math.h>
 #include <SDL2/SDL.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
+#endif
 #include "sa_host.h"
 
 extern SDL_Window *sa_window;
@@ -43,14 +60,14 @@ static obj *me(void) { uint32_t i = rd32(ARG(0) + 4); return (i < MAXO && rd32(A
 static obj *og(uint32_t g) { if (!g) return NULL; uint32_t i = rd32(g + 4); return (i < MAXO && rd32(g + 8) == 0x44334439u) ? O[i] : NULL; }
 
 /* ================= device state ================= */
-static SDL_GLContext ctx; static SDL_threadID ctx_thread;
+static SDL_GLContext ctx; static _Atomic SDL_threadID ctx_thread;
 static int bb_w = 1920, bb_h = 1080; static obj *backbuf, *dev_o, *sc_o, *autodepth;
 static obj *rt0; static obj *tex_bound[8]; static obj *vs_cur, *ps_cur;
 static uint32_t fvf, rs[256], tss[8][33], samp[8][14];
 static float vsc[256][4], psc[32][4], xf[512][16];
 static struct { uint32_t x, y, w, h; float mn, mx; } vp;
 static struct { int32_t l, t, r, b; } scis;
-static GLuint vao, vbo, ff_prog, cur_prog; static int in_scene;
+static GLuint vao, vbo, ff_prog, cur_prog; static int in_scene, has_mirror_clamp = 1, in_draw = 0;
 
 static void cur(void) {
     if (!ctx) return;
@@ -184,7 +201,8 @@ static void apply_state(void) {
         obj *t = tex_bound[s];
         glBindTexture(GL_TEXTURE_2D, t ? t->tex : 0);
         if (t) {
-            static const GLenum wrap[] = { GL_REPEAT, GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRROR_CLAMP_TO_EDGE };
+            GLenum w5 = has_mirror_clamp ? GL_MIRROR_CLAMP_TO_EDGE : GL_MIRRORED_REPEAT;
+            const GLenum wrap[] = { GL_REPEAT, GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, w5 };
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap[samp[s][1] <= 5 ? samp[s][1] : 1]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap[samp[s][2] <= 5 ? samp[s][2] : 1]);
             int lin_mag = samp[s][5] >= 2, lin_min = samp[s][6] >= 2, mip = samp[s][7];
@@ -308,15 +326,31 @@ static void fill_caps(uint32_t p) {
 }
 M(D_GetDeviceCaps, 4) { fill_caps(ARG(3)); R(4, 0); }
 M(D_GetAdapterMonitor, 2) { R(2, 0x60001); }
+static int on_resize_watch(void *userdata, SDL_Event *e) {
+    (void)userdata;
+    if (e->type == SDL_WINDOWEVENT &&
+        (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e->window.event == SDL_WINDOWEVENT_EXPOSED)) {
+        extern int sa_start_mute(void);
+        if (ctx && backbuf && sa_paused && !in_draw && !in_scene && !sa_start_mute() && SDL_ThreadID() == atomic_load(&ctx_thread)) {
+            sa_video_redraw();
+        }
+    }
+    return 0;
+}
 static void create_gl(void) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE); SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+#ifdef __APPLE__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#endif
     ctx = SDL_GL_CreateContext(sa_window);
     if (!ctx) sa_fatal("OpenGL 3.3 unavailable: %s", SDL_GetError());
     ctx_thread = SDL_ThreadID();
-    sa_log("OpenGL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    has_mirror_clamp = SDL_GL_ExtensionSupported("GL_ARB_texture_mirror_clamp_to_edge") || SDL_GL_ExtensionSupported("GL_EXT_texture_mirror_clamp_to_edge");
+    sa_log("OpenGL: %s / %s (mirror_clamp=%d)", glGetString(GL_RENDERER), glGetString(GL_VERSION), has_mirror_clamp);
     glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo);
     ff_vs = compile(GL_VERTEX_SHADER, VS_FF); ff_ps = compile(GL_FRAGMENT_SHADER, PS_FF);
+    SDL_AddEventWatch(on_resize_watch, NULL);
 }
 static void reset_states(void) {
     memset(rs, 0, sizeof rs); rs[7] = 1; rs[14] = 1; rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[25] = 8; rs[168] = 15; rs[171] = 1;
@@ -386,11 +420,13 @@ obj *sa_playfield;
 /* [video] latency: frames the graphics driver may queue after Present. 0 = driver default (often 2-3),
  * 1 = at most one (wait for the previous frame's fence, almost free), 2 = none (glFinish: lowest input lag, costs GPU time). */
 static int v_lat = 1;
-static int v_crt = -1, v_nobezel, v_scx = 200, v_scy = 200, v_fs, v_fs_applied = -1;
-/* TATE ([video] tate=1, F7): playfield only, turned 90 degrees for a monitor standing on its side, scaled to fill.
- * [video] tate_dir: 1 = monitor turned clockwise (image turned counter-clockwise), 2 = monitor turned counter-clockwise.
- * The CRT filter is applied after the rotation, so scanlines follow the monitor's own lines, as on a real cabinet. */
+static int v_crt = -1, v_nobezel, v_scx = 300, v_scy = 300, v_fs, v_fs_applied = -1, v_intscale;
 static int v_tate, v_tate_dir = 1;
+static _Atomic int ux_esc_mode = 0, ux_confirm_quit = 1, ux_auto_pause = 1;
+static int ux_aime = 0, ux_loaded = 0;
+static _Atomic int req_pause_toggle, req_quit, req_quit_force;
+static _Atomic int focus_lost_pending, focus_auto_paused;
+static int in_quit_alert = 0;
 static obj rot_o;                                   /* rotated playfield, 288x224, 1x grid */
 static GLuint rot_prog;
 static const char *ROT_PS =
@@ -414,50 +450,228 @@ static const char *CRT_PS =
     " ivec3 a=ivec3(px(x0,sy)*255.0+0.5), b=ivec3(px(x1,sy)*255.0+0.5); ivec3 c=(a*(256-wx)+b*wx)>>8;\n"
     " ivec3 m; for(int k=0;k<3;k++){ float mm=1.0; if(mk>0.0){ mm=((x%3)==k)?1.0:(1.0-mk); mm*=mboost; } m[k]=int(min(mm*vx,1.6)*256.0); }\n"
     " c=min(((c*yf)>>8)*m>>8,ivec3(255)); o=vec4(vec3(c)/255.0,1.0); }\n";
-static void video_settings(void) {
-    v_crt = 0; FILE *f = fopen("aleste.ini", "rb"); char l[256]; int sec = 0;
-    if (f) { while (fgets(l, sizeof l, f)) { if (l[0] == '[') sec = !strncmp(l, "[video]", 7);
-        else if (sec && !strncmp(l, "crt=", 4)) v_crt = atoi(l + 4) & 3; else if (sec && !strncmp(l, "nobezel=", 8)) v_nobezel = atoi(l + 8) != 0;
-        else if (sec && !strncmp(l, "tate=", 5)) v_tate = atoi(l + 5) != 0; else if (sec && !strncmp(l, "latency=", 8)) { v_lat = atoi(l + 8); if (v_lat < 0 || v_lat > 2) v_lat = 1; } else if (sec && !strncmp(l, "tate_dir=", 9)) v_tate_dir = atoi(l + 9) == 2 ? 2 : 1; } fclose(f); }
-    f = fopen("config.txt", "rb");
-    if (f) { while (fgets(l, sizeof l, f)) { if (!strncmp(l, "DISP_SCALE_X=", 13)) v_scx = atoi(l + 13); if (!strncmp(l, "DISP_SCALE_Y=", 13)) v_scy = atoi(l + 13); if (!strncmp(l, "FULLSCREEN=", 11)) v_fs = atoi(l + 11) != 0; } fclose(f); }
-    if (v_scx < 100) v_scx = 100; if (v_scy < 100) v_scy = 100;
-    sa_log("display: crt=%d bezel=%s tate=%d dir=%d latency=%d (F9: CRT, F8: bezel, F7: TATE)", v_crt, v_nobezel ? "off" : "on", v_tate, v_tate_dir, v_lat);
+static void video_settings(void);
+void sa_ux_load(void) {
+    if (ux_loaded) return;
+    ux_loaded = 1;
+#ifdef __APPLE__
+    ux_esc_mode = sa_ini_get_int("mac", "esc_mode", 0) ? 1 : 0;
+    ux_confirm_quit = sa_ini_get_int("mac", "confirm_quit", 1) ? 1 : 0;
+    ux_auto_pause = sa_ini_get_int("mac", "auto_pause", 1) ? 1 : 0;
+#else
+    ux_esc_mode = sa_ini_get_int("mac", "esc_mode", 1) ? 1 : 0;
+    ux_confirm_quit = sa_ini_get_int("mac", "confirm_quit", 0) ? 1 : 0;
+    ux_auto_pause = sa_ini_get_int("mac", "auto_pause", 0) ? 1 : 0;
+#endif
+    ux_aime = sa_ini_get_int("apm", "aime", 0) ? 1 : 0;
+    sa_keys_load();
+    video_settings();
 }
-/* writes a key of section sec to aleste.ini (adds the section if needed) */
-static void ini_set(const char *sec_name, const char *key, int val) {
-    char hdr[64]; snprintf(hdr, sizeof hdr, "[%s]", sec_name); size_t hl = strlen(hdr);
-    FILE *f = fopen("aleste.ini", "rb"); char *buf = NULL; long n = 0;
-    if (f) { fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET); buf = malloc((size_t)n + 1); if (fread(buf, 1, (size_t)n, f) != (size_t)n) {} buf[n] = 0; fclose(f); }
-    char *out = malloc((size_t)n + 256); size_t o = 0; int sec = 0, done = 0; size_t kl = strlen(key); const char *p = buf ? buf : "";
-    while (*p) {
-        const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p + 1) : strlen(p);
-        if (*p == '[') { if (sec && !done) { o += (size_t)sprintf(out + o, "%s=%d\r\n", key, val); done = 1; } sec = !strncmp(p, hdr, hl); }
-        if (sec && !strncmp(p, key, kl) && p[kl] == '=') { if (!done) o += (size_t)sprintf(out + o, "%s=%d\r\n", key, val); done = 1; }
-        else { memcpy(out + o, p, len); o += len; }
-        p += len;
+static void video_settings(void) {
+    v_crt = sa_ini_get_int("video", "crt", 0) & 3;
+    v_nobezel = sa_ini_get_int("video", "nobezel", 0) != 0;
+    v_tate = sa_ini_get_int("video", "tate", 0) != 0;
+    v_tate_dir = sa_ini_get_int("video", "tate_dir", 1) == 2 ? 2 : 1;
+    v_lat = sa_ini_get_int("video", "latency", 1);
+    if (v_lat < 0 || v_lat > 2) v_lat = 1;
+    v_intscale = sa_ini_get_int("video", "int_scale", 0) != 0;
+    int ini_scx = sa_ini_get_int("config", "DISP_SCALE_X", -1);
+    int ini_scy = sa_ini_get_int("config", "DISP_SCALE_Y", -1);
+    int ini_fs  = sa_ini_get_int("config", "FULLSCREEN", -1);
+    v_scx = ini_scx >= 0 ? ini_scx : 200;
+    v_scy = ini_scy >= 0 ? ini_scy : 200;
+    v_fs  = ini_fs >= 0 ? (ini_fs != 0) : 0;
+    if (ini_scx < 0 || ini_scy < 0 || ini_fs < 0) {
+        char cfgp[1200]; sa_read_path("config.txt", cfgp, sizeof cfgp);
+        FILE *f = fopen(cfgp, "rb");
+        if (f) {
+            char l[256];
+            while (fgets(l, sizeof l, f)) {
+                if (ini_scx < 0 && !strncmp(l, "DISP_SCALE_X=", 13)) v_scx = atoi(l + 13);
+                if (ini_scy < 0 && !strncmp(l, "DISP_SCALE_Y=", 13)) v_scy = atoi(l + 13);
+                if (ini_fs < 0 && !strncmp(l, "FULLSCREEN=", 11)) v_fs = atoi(l + 11) != 0;
+            }
+            fclose(f);
+        }
     }
-    if (!done) { if (!sec) o += (size_t)sprintf(out + o, "%s\r\n", hdr); o += (size_t)sprintf(out + o, "%s=%d\r\n", key, val); }
-    f = fopen("aleste.ini", "wb"); if (f) { fwrite(out, 1, o, f); fclose(f); }
-    free(out); free(buf);
+    if (v_scx < 100) v_scx = 100;
+    if (v_scy < 100) v_scy = 100;
+    v_fs_applied = 0;
+    sa_log("display: crt=%d bezel=%s tate=%d dir=%d latency=%d intscale=%d grid=%dx%d fs=%d",
+           v_crt, v_nobezel ? "off" : "on", v_tate, v_tate_dir, v_lat, v_intscale, v_scx, v_scy, v_fs);
+}
+static void sync_menu(void) {
+#ifdef __APPLE__
+    sa_mac_update_menu();
+#endif
+}
+int sa_video_get_crt(void) { if (v_crt < 0) sa_ux_load(); return v_crt; }
+void sa_video_set_crt(int lvl) { v_crt = lvl & 3; sa_ini_set_int("video", "crt", v_crt); sa_log("video: crt=%d", v_crt); sync_menu(); }
+int sa_video_get_nobezel(void) { if (v_crt < 0) sa_ux_load(); return v_nobezel; }
+void sa_video_set_nobezel(int on) { v_nobezel = on != 0; sa_ini_set_int("video", "nobezel", v_nobezel); sa_log("video: bezel %s", v_nobezel ? "off" : "on"); sync_menu(); }
+int sa_video_get_tate(void) { if (v_crt < 0) sa_ux_load(); return v_tate; }
+void sa_video_set_tate(int on) { v_tate = on != 0; sa_ini_set_int("video", "tate", v_tate); sa_log("video: tate=%d", v_tate); sync_menu(); }
+int sa_video_get_tate_dir(void) { if (v_crt < 0) sa_ux_load(); return v_tate_dir; }
+void sa_video_set_tate_dir(int dir) { v_tate_dir = dir == 2 ? 2 : 1; sa_ini_set_int("video", "tate_dir", v_tate_dir); sa_log("video: tate_dir=%d", v_tate_dir); sync_menu(); }
+int sa_video_get_latency(void) { if (v_crt < 0) sa_ux_load(); return v_lat; }
+void sa_video_set_latency(int lat) { if (lat < 0) lat = 0; if (lat > 2) lat = 2; v_lat = lat; sa_ini_set_int("video", "latency", v_lat); sa_log("video: latency=%d", v_lat); sync_menu(); }
+int sa_video_get_intscale(void) { if (v_crt < 0) sa_ux_load(); return v_intscale; }
+void sa_video_set_intscale(int on) { v_intscale = on != 0; sa_ini_set_int("video", "int_scale", v_intscale); sa_log("video: int_scale=%d", v_intscale); sync_menu(); }
+int sa_video_get_scale(void) { if (v_crt < 0) sa_ux_load(); return v_scx; }
+void sa_video_set_scale(int pct) {
+    if (pct < 100) pct = 100;
+    if (pct > 600) pct = 600;
+    v_scx = v_scy = pct;
+    sa_ini_kv kvs[2] = { { "DISP_SCALE_X", pct }, { "DISP_SCALE_Y", pct } };
+    sa_ini_set_ints("config", kvs, 2);
+    sa_log("video: scale_grid=%d%%", pct);
+    sync_menu();
+}
+int sa_video_get_fullscreen(void) {
+#ifdef __APPLE__
+    if (sa_window) return sa_mac_is_fullscreen();
+#endif
+    if (v_crt < 0) sa_ux_load();
+    return v_fs;
+}
+void sa_video_set_fullscreen(int on, int from_os) {
+    v_fs = on != 0;
+    v_fs_applied = v_fs;
+    sa_ini_set_int("config", "FULLSCREEN", v_fs);
+#ifdef __APPLE__
+    if (!from_os && sa_window && sa_mac_is_fullscreen() != v_fs) sa_mac_toggle_fullscreen();
+#else
+    if (!from_os && sa_window) SDL_SetWindowFullscreen(sa_window, v_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#endif
+    sa_log("video: %s", v_fs ? "fullscreen" : "window");
+    sync_menu();
+}
+void sa_video_toggle_fullscreen(void) {
+#ifdef __APPLE__
+    if (sa_window) { sa_mac_toggle_fullscreen(); return; }
+#endif
+    sa_video_set_fullscreen(!v_fs, 0);
+}
+int sa_ux_get_esc_mode(void) { if (!ux_loaded) sa_ux_load(); return ux_esc_mode; }
+void sa_ux_set_esc_mode(int mode) { ux_esc_mode = mode ? 1 : 0; sa_ini_set_int("mac", "esc_mode", ux_esc_mode); }
+int sa_ux_get_confirm_quit(void) { if (!ux_loaded) sa_ux_load(); return ux_confirm_quit; }
+void sa_ux_set_confirm_quit(int on) { ux_confirm_quit = on != 0; sa_ini_set_int("mac", "confirm_quit", ux_confirm_quit); }
+int sa_ux_get_auto_pause(void) { if (!ux_loaded) sa_ux_load(); return ux_auto_pause; }
+void sa_ux_set_auto_pause(int on) { ux_auto_pause = on != 0; sa_ini_set_int("mac", "auto_pause", ux_auto_pause); }
+int sa_ux_get_aime(void) { if (!ux_loaded) sa_ux_load(); return ux_aime; }
+void sa_ux_set_aime(int on) { ux_aime = on != 0; sa_ini_set_int("apm", "aime", ux_aime); }
+void sa_request_pause_toggle(void) { req_pause_toggle = 1; }
+void sa_request_quit(int force) { req_quit = 1; if (force) req_quit_force = 1; }
+int sa_is_paused(void) { return sa_paused; }
+void sa_focus_lost(void) {
+    if (in_quit_alert) return;
+    if (atomic_load(&ux_auto_pause) && !sa_paused) atomic_store(&focus_lost_pending, 1);
+}
+void sa_focus_gained(void) {
+    if (in_quit_alert) return;
+    atomic_store(&focus_lost_pending, 0);
+    if (atomic_load(&focus_auto_paused) && sa_paused) atomic_store(&focus_auto_paused, 0);
+}
+void sa_poll_host_actions(void) {
+    if (atomic_exchange(&req_quit, 0)) {
+        int force = atomic_exchange(&req_quit_force, 0);
+#ifdef __APPLE__
+        int ok = force || !atomic_load(&ux_confirm_quit);
+        if (!ok) {
+            int was_paused = sa_paused;
+            int was_auto = atomic_load(&focus_auto_paused);
+            in_quit_alert = 1;
+            if (!was_paused) sa_pause_set(1);
+            sa_cursor_set_focus(0);
+            ok = sa_mac_confirm_quit();
+            in_quit_alert = 0;
+            sa_clear_inputs();
+            sa_esc_reset();
+            if (!ok) {
+                atomic_store(&focus_auto_paused, was_auto);
+                if (!was_paused) {
+                    sa_pause_set(0);
+                    sa_cursor_set_focus(sa_mac_is_game_key());
+                } else {
+                    sa_cursor_set_focus(0);
+                }
+            }
+        }
+        if (ok) {
+            sa_log("quitting cleanly by user request");
+            fflush(NULL);
+            exit(0);
+        }
+#else
+        (void)force;
+        extern void PostQuit(void);
+        PostQuit();
+#endif
+    }
+}
+static void draw_frame(int dim, int from_resize);
+void sa_video_redraw(void) {
+    if (!ctx || !backbuf || in_draw || in_scene) return;
+    cur();
+    GLint prev_dfb = 0, prev_rfb = 0, prev_vp[4] = { 0 }, prev_prog = 0, prev_tex = 0, prev_vao = 0, prev_act = 0;
+    GLboolean prev_cm[4] = { 1, 1, 1, 1 }, prev_cc[4];
+    GLfloat prev_clr[4] = { 0, 0, 0, 1 };
+    GLboolean prev_sc = glIsEnabled(GL_SCISSOR_TEST), prev_bl = glIsEnabled(GL_BLEND);
+    GLboolean prev_dt = glIsEnabled(GL_DEPTH_TEST), prev_st = glIsEnabled(GL_STENCIL_TEST), prev_cf = glIsEnabled(GL_CULL_FACE);
+    (void)prev_cc;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_dfb);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_rfb);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_act);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cm);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_clr);
+    draw_frame(sa_paused, 1);
+    SDL_GL_SwapWindow(sa_window);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_dfb);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_rfb);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glUseProgram((GLuint)prev_prog);
+    glActiveTexture((GLenum)prev_act);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glBindVertexArray((GLuint)prev_vao);
+    glColorMask(prev_cm[0], prev_cm[1], prev_cm[2], prev_cm[3]);
+    glClearColor(prev_clr[0], prev_clr[1], prev_clr[2], prev_clr[3]);
+    if (prev_sc) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    if (prev_bl) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (prev_dt) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prev_st) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+    if (prev_cf) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
 }
 static GLuint dim_prog;
 static const char *DIM_PS = "#version 330 core\nout vec4 o; void main(){ o=vec4(0.0,0.0,0.0,0.55); }\n";
-static void draw_frame(int dim);
-static void pause_loop(void);
+static void pause_loop(int auto_mode);
+static void poll_display_keys(void) {
+    extern uint8_t sa_keys[256];
+    static uint8_t k9, k8, k7, kfs;
+    if (sa_input_capturing) return;
+    if (sa_keys[0x78] && !k9) sa_video_set_crt((v_crt + 1) & 3);
+    k9 = sa_keys[0x78];
+    if (sa_keys[0x77] && !k8) sa_video_set_nobezel(!v_nobezel);
+    k8 = sa_keys[0x77];
+    if (sa_keys[0x76] && !k7) sa_video_set_tate(!v_tate);
+    k7 = sa_keys[0x76];
+    if (sa_keys[0x7A] && !kfs) sa_video_toggle_fullscreen();
+    kfs = sa_keys[0x7A];
+}
 static void present(void) {
     cur(); gl_gc();
-    if (v_crt < 0) video_settings();
-    { extern uint8_t sa_keys[256]; static uint8_t k9, k8;
-      if (sa_keys[0x78] && !k9) { v_crt = (v_crt + 1) & 3; ini_set("video", "crt", v_crt); sa_log("F9: crt=%d", v_crt); } k9 = sa_keys[0x78];
-      if (sa_keys[0x77] && !k8) { v_nobezel = !v_nobezel; ini_set("video", "nobezel", v_nobezel); sa_log("F8: bezel %s", v_nobezel ? "off" : "on"); } k8 = sa_keys[0x77];
-      static uint8_t k7; if (sa_keys[0x76] && !k7) { v_tate = !v_tate; ini_set("video", "tate", v_tate); sa_log("F7: TATE %s", v_tate ? "on" : "off"); } k7 = sa_keys[0x76];
-      /* F11 or Alt+Enter: fullscreen (borderless, desktop resolution) <-> window; saved as the game's FULLSCREEN setting */
-      static uint8_t kfs; int fsk = sa_keys[0x7A] || (sa_keys[0x12] && sa_keys[0x0D]);
-      if (fsk && !kfs) { v_fs = !v_fs; ini_set("config", "FULLSCREEN", v_fs); sa_log("%s: %s", sa_keys[0x7A] ? "F11" : "Alt+Enter", v_fs ? "fullscreen" : "window"); } kfs = (uint8_t)fsk; }
+    if (v_crt < 0) sa_ux_load();
+    poll_display_keys();
+    (void)sa_esc_handle(0);
+    sa_poll_host_actions();
+#ifndef __APPLE__
     if (v_fs != v_fs_applied) { SDL_SetWindowFullscreen(sa_window, v_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0); v_fs_applied = v_fs; }
+#endif
     { extern int sa_start_hidden(void); if (sa_start_hidden()) return; }   /* Start -> KEY CONFIG transition (#5) */
-    draw_frame(0);
+    draw_frame(0, 0);
     static int perf = -1; static double t_end, acc_cpu, acc_swap; static int pn;
     if (perf < 0) perf = getenv("SA_PERF") != NULL;
     struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0); double a = t0.tv_sec + t0.tv_nsec * 1e-9;
@@ -470,7 +684,8 @@ static void present(void) {
     struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); double b = t1.tv_sec + t1.tv_nsec * 1e-9;
     if (perf && t_end > 0) { acc_cpu += a - t_end; acc_swap += b - a; if (++pn == 300) { sa_log("perf: game + render %.2f ms/frame, swap %.2f ms/frame", acc_cpu * 1000 / pn, acc_swap * 1000 / pn); acc_cpu = acc_swap = 0; pn = 0; } }
     limit_fps();
-    { static int was = 1; int d = sa_pause_button(); if (d && !was) { pause_loop(); d = 1; } was = d; }
+    if (focus_lost_pending) { focus_lost_pending = 0; pause_loop(1); }
+    { static int was = 1; int d = sa_pause_button(); if ((d && !was) || req_pause_toggle) { req_pause_toggle = 0; pause_loop(0); d = 1; } was = d; }
     { struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2); t_end = t2.tv_sec + t2.tv_nsec * 1e-9; }
     static unsigned n;
     if (++n == 1 || n % 600 == 0) {
@@ -478,24 +693,41 @@ static void present(void) {
         sa_log("d3d9: frame %u presented (game heap %u MB used of %u, free %u+%u MB; textures %d live, %d freed)", n, top, (G_HEAP_HI - G_HEAP_LO) >> 20, fs, fb, live, tex_freed);
     }
 }
-/* Pause: the game's main thread waits here (its clocks and the sound stand still, see sa_misc.c); the last image
- * is shown dimmed. Same button again (or Esc, which then quits the game) to resume. */
-static void pause_loop(void) {
+/* Pause: the game's main thread waits here (its clocks and sound stand still). */
+static void pause_loop(int auto_mode) {
     sa_pause_set(1);
+    sa_cursor_set_focus(0);
+    focus_auto_paused = auto_mode;
+    sync_menu();
     char title[256]; snprintf(title, sizeof title, "%s", SDL_GetWindowTitle(sa_window)); char t2[300]; snprintf(t2, sizeof t2, "%s - PAUSE", title); SDL_SetWindowTitle(sa_window, t2);
-    extern uint8_t sa_keys[256]; extern int sa_pump_events(void);
+    extern uint8_t sa_keys[256]; extern void sa_pump_events(void);
     int was = 1;
     for (;;) {
-        if (sa_pump_events()) break;                       /* window closed: let the game handle it */
-        int d = sa_pause_button(); if (d && !was) break; was = d;
-        if (sa_keys[0x1B]) break;                          /* Esc: resume, the game then sees Esc and quits */
-        draw_frame(1); SDL_GL_SwapWindow(sa_window); SDL_Delay(16);
+        sa_pump_events();
+        poll_display_keys();
+        sa_poll_host_actions();
+        if (auto_mode && !focus_auto_paused) break;        /* focus regained */
+        int d = sa_pause_button();
+        if ((d && !was) || req_pause_toggle) { req_pause_toggle = 0; break; }
+        was = d;
+        if (sa_esc_handle(1)) break;
+        draw_frame(1, 0); SDL_GL_SwapWindow(sa_window); SDL_Delay(16);
     }
+    focus_auto_paused = 0;
     SDL_SetWindowTitle(sa_window, title);
     sa_pause_set(0);
+#ifdef __APPLE__
+    sa_cursor_set_focus(sa_mac_is_game_key());
+#else
+    sa_cursor_set_focus(1);
+#endif
+    sync_menu();
 }
-static void draw_frame(int dim) {
+static void draw_frame(int dim, int from_resize) {
+    if (in_draw) return;
+    in_draw = 1;
     int ww, wh; SDL_GL_GetDrawableSize(sa_window, &ww, &wh);
+    if (ww <= 0 || wh <= 0) { in_draw = 0; return; }
     obj *src = (v_nobezel && sa_playfield) ? sa_playfield : backbuf->parent;
     if (v_tate && sa_playfield) {   /* TATE: turn the playfield into rot_o (288x224), then display it like the playfield */
         obj *p = sa_playfield;
@@ -522,6 +754,7 @@ static void draw_frame(int dim) {
     if (!pix) { gw = sw * 100 / v_scx; gh = sh * 100 / v_scy; }
     /* fit to the window keeping the aspect ratio (ratio of the 1x grid) */
     float s = (float)ww / gw < (float)wh / gh ? (float)ww / gw : (float)wh / gh;
+    if (v_intscale && s >= 1.0f) s = floorf(s);
     /* playfield only / TATE: fill the screen height (or width), proportional; sharp pixels below ("sharp bilinear") */
     int dw = (int)(gw * s), dh = (int)(gh * s), dx = (ww - dw) / 2, dy = (wh - dh) / 2;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); glViewport(0, 0, ww, wh);
@@ -562,7 +795,8 @@ static void draw_frame(int dim) {
         glBindVertexArray(vao); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glDisable(GL_BLEND); glUseProgram(0);
     }
-    { extern void sa_capture_check(void); sa_capture_check(); }
+    if (!from_resize) { extern void sa_capture_check(void); sa_capture_check(); }
+    in_draw = 0;
 }
 M(V_Present, 5) { present(); R(5, 0); }
 M(V_GetBackBuffer, 5) { wr32(ARG(4), backbuf->g); backbuf->ref++; R(5, 0); }
@@ -820,23 +1054,27 @@ void sa_capture_check(void) {   /* image as shown in the window (before the buff
             glReadPixels(x0, 0, cw, wh, GL_BGRA, GL_UNSIGNED_BYTE, px);
             int ow = cw / 4, oh = wh / 4; uint8_t *o = malloc((size_t)ow * oh * 4);
             for (int y = 0; y < oh; y++) for (int x = 0; x < ow; x++) memcpy(o + 4 * (y * ow + x), px + 4 * ((size_t)y * 4 * cw + x * 4), 4);
-            char nm[64]; snprintf(nm, sizeof nm, "fd_%05u_%02u.bmp", sa_frame_no, st); FILE *f = fopen(nm, "wb");
+            char nm[1200]; sa_write_path("fd_tmp", nm, sizeof nm); char *sl = strrchr(nm, '/'); if (sl) snprintf(sl + 1, sizeof nm - (size_t)(sl + 1 - nm), "fd_%05u_%02u.bmp", sa_frame_no, st); else snprintf(nm, sizeof nm, "fd_%05u_%02u.bmp", sa_frame_no, st);
+            FILE *f = fopen(nm, "wb");
             if (f) { uint8_t h[54] = { 'B', 'M' }; uint32_t sz = 54 + (uint32_t)(ow * oh * 4); memcpy(h + 2, &sz, 4); h[10] = 54; h[14] = 40; int32_t w = ow, hh = oh;
                 memcpy(h + 18, &w, 4); memcpy(h + 22, &hh, 4); h[26] = 1; h[28] = 32; fwrite(h, 1, 54, f); fwrite(o, 4, (size_t)ow * oh, f); fclose(f); }
             free(o); free(px);
         }
     }
     static unsigned n; if (++n % 30) return;
-    FILE *r = fopen("capture.req", "rb"); if (!r) return; fclose(r); remove("capture.req");
+    char reqp[1200], outp[1200];
+    sa_write_path("capture.req", reqp, sizeof reqp);
+    FILE *r = fopen(reqp, "rb"); if (!r) return; fclose(r); remove(reqp);
     int ww, wh; SDL_GL_GetDrawableSize(sa_window, &ww, &wh);
     uint8_t *px = malloc((size_t)ww * wh * 4);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); glReadBuffer(GL_BACK); glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, ww, wh, GL_BGRA, GL_UNSIGNED_BYTE, px);
-    FILE *f = fopen("capture.bmp", "wb");
+    sa_write_path("capture.bmp", outp, sizeof outp);
+    FILE *f = fopen(outp, "wb");
     if (f) {
         uint8_t h[54] = { 'B', 'M' }; uint32_t sz = 54 + (uint32_t)(ww * wh * 4);
         memcpy(h + 2, &sz, 4); h[10] = 54; h[14] = 40; int32_t w = ww, hh = wh; memcpy(h + 18, &w, 4); memcpy(h + 22, &hh, 4); h[26] = 1; h[28] = 32;
-        fwrite(h, 1, 54, f); fwrite(px, 4, (size_t)ww * wh, f); fclose(f); sa_log("capture: capture.bmp (%dx%d)", ww, wh);
+        fwrite(h, 1, 54, f); fwrite(px, 4, (size_t)ww * wh, f); fclose(f); sa_log("capture: %s (%dx%d)", outp, ww, wh);
     }
     free(px);
 }
