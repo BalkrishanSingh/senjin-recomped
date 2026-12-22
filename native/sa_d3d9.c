@@ -422,17 +422,22 @@ obj *sa_playfield;
 static int v_lat = 1;
 static int v_crt = -1, v_nobezel, v_scx = 300, v_scy = 300, v_fs, v_fs_applied = -1, v_intscale;
 static int v_tate, v_tate_dir = 1;
-static _Atomic int ux_esc_mode = 0, ux_confirm_quit = 1, ux_auto_pause = 1;
+static _Atomic int ux_auto_pause = 1;
 static int ux_aime = 0, ux_loaded = 0;
-static _Atomic int req_pause_toggle, req_quit, req_quit_force;
-static _Atomic int focus_lost_pending, focus_auto_paused;
-static int in_quit_alert = 0;
+enum { RESTART_NONE = 0, RESTART_CONFIRM = 1, RESTART_FORCE = 2 };
+static _Atomic int req_pause_toggle, req_restart, req_resume_after_restart, req_quit;
+static _Atomic int focus_lost_pending;
+#ifndef __APPLE__
+static _Atomic int focus_auto_paused;
+#endif
 static obj rot_o;                                   /* rotated playfield, 288x224, 1x grid */
 static GLuint rot_prog;
+static GLint rot_u_src = -1, rot_u_sz = -1, rot_u_dir = -1;
 static const char *ROT_PS =
     "#version 330 core\nuniform sampler2D uSrc; uniform ivec2 uSz; uniform int uDir; out vec4 o;\n"
     "void main(){ ivec2 d=ivec2(gl_FragCoord.xy); ivec2 p = uDir==2 ? ivec2(d.y, uSz.y-1-d.x) : ivec2(uSz.x-1-d.y, d.x); o=texelFetch(uSrc,p,0); }\n";
 static GLuint crt_prog;
+static GLint crt_u_src = -1, crt_u_tex = -1, crt_u_grid = -1, crt_u_dst = -1, crt_u_lvl = -1;
 static const char *CRT_VS = "#version 330 core\nconst vec2 P[4]=vec2[4](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));\nvoid main(){ gl_Position=vec4(P[gl_VertexID],0,1); }\n";
 static const char *CRT_PS =
     "#version 330 core\nuniform sampler2D uSrc; uniform ivec2 uTex; uniform ivec2 uGrid; uniform ivec4 uDst; uniform int uLvl; out vec4 o;\n"
@@ -455,12 +460,8 @@ void sa_ux_load(void) {
     if (ux_loaded) return;
     ux_loaded = 1;
 #ifdef __APPLE__
-    ux_esc_mode = sa_ini_get_int("mac", "esc_mode", 0) ? 1 : 0;
-    ux_confirm_quit = sa_ini_get_int("mac", "confirm_quit", 1) ? 1 : 0;
-    ux_auto_pause = sa_ini_get_int("mac", "auto_pause", 1) ? 1 : 0;
+    ux_auto_pause = 1;
 #else
-    ux_esc_mode = sa_ini_get_int("mac", "esc_mode", 1) ? 1 : 0;
-    ux_confirm_quit = sa_ini_get_int("mac", "confirm_quit", 0) ? 1 : 0;
     ux_auto_pause = sa_ini_get_int("mac", "auto_pause", 0) ? 1 : 0;
 #endif
     ux_aime = sa_ini_get_int("apm", "aime", 0) ? 1 : 0;
@@ -502,6 +503,7 @@ static void video_settings(void) {
 }
 static void sync_menu(void) {
 #ifdef __APPLE__
+    sa_overlay_mark_dirty();
     sa_mac_update_menu();
 #endif
 }
@@ -513,6 +515,7 @@ int sa_video_get_tate(void) { if (v_crt < 0) sa_ux_load(); return v_tate; }
 void sa_video_set_tate(int on) { v_tate = on != 0; sa_ini_set_int("video", "tate", v_tate); sa_log("video: tate=%d", v_tate); sync_menu(); }
 int sa_video_get_tate_dir(void) { if (v_crt < 0) sa_ux_load(); return v_tate_dir; }
 void sa_video_set_tate_dir(int dir) { v_tate_dir = dir == 2 ? 2 : 1; sa_ini_set_int("video", "tate_dir", v_tate_dir); sa_log("video: tate_dir=%d", v_tate_dir); sync_menu(); }
+int sa_video_is_tate_active(void) { return v_tate && sa_playfield != NULL; }
 int sa_video_get_latency(void) { if (v_crt < 0) sa_ux_load(); return v_lat; }
 void sa_video_set_latency(int lat) { if (lat < 0) lat = 0; if (lat > 2) lat = 2; v_lat = lat; sa_ini_set_int("video", "latency", v_lat); sa_log("video: latency=%d", v_lat); sync_menu(); }
 int sa_video_get_intscale(void) { if (v_crt < 0) sa_ux_load(); return v_intscale; }
@@ -552,63 +555,61 @@ void sa_video_toggle_fullscreen(void) {
 #endif
     sa_video_set_fullscreen(!v_fs, 0);
 }
-int sa_ux_get_esc_mode(void) { if (!ux_loaded) sa_ux_load(); return ux_esc_mode; }
-void sa_ux_set_esc_mode(int mode) { ux_esc_mode = mode ? 1 : 0; sa_ini_set_int("mac", "esc_mode", ux_esc_mode); }
-int sa_ux_get_confirm_quit(void) { if (!ux_loaded) sa_ux_load(); return ux_confirm_quit; }
-void sa_ux_set_confirm_quit(int on) { ux_confirm_quit = on != 0; sa_ini_set_int("mac", "confirm_quit", ux_confirm_quit); }
-int sa_ux_get_auto_pause(void) { if (!ux_loaded) sa_ux_load(); return ux_auto_pause; }
-void sa_ux_set_auto_pause(int on) { ux_auto_pause = on != 0; sa_ini_set_int("mac", "auto_pause", ux_auto_pause); }
 int sa_ux_get_aime(void) { if (!ux_loaded) sa_ux_load(); return ux_aime; }
-void sa_ux_set_aime(int on) { ux_aime = on != 0; sa_ini_set_int("apm", "aime", ux_aime); }
 void sa_request_pause_toggle(void) { req_pause_toggle = 1; }
-void sa_request_quit(int force) { req_quit = 1; if (force) req_quit_force = 1; }
+void sa_request_restart(int force) {
+    int want = force ? RESTART_FORCE : RESTART_CONFIRM;
+    int cur = atomic_load(&req_restart);
+    if (want > cur) atomic_store(&req_restart, want);
+}
+void sa_request_quit(void) {
+    atomic_store(&req_quit, 1);
+}
 int sa_is_paused(void) { return sa_paused; }
 void sa_focus_lost(void) {
-    if (in_quit_alert) return;
     if (atomic_load(&ux_auto_pause) && !sa_paused) atomic_store(&focus_lost_pending, 1);
 }
 void sa_focus_gained(void) {
-    if (in_quit_alert) return;
     atomic_store(&focus_lost_pending, 0);
-    if (atomic_load(&focus_auto_paused) && sa_paused) atomic_store(&focus_auto_paused, 0);
+#ifndef __APPLE__
+    if (atomic_load(&focus_auto_paused)) atomic_store(&focus_auto_paused, 0);
+#endif
 }
-void sa_poll_host_actions(void) {
-    if (atomic_exchange(&req_quit, 0)) {
-        int force = atomic_exchange(&req_quit_force, 0);
+static void pause_loop(int auto_mode, int open_confirm);
+static int poll_host_actions(void) {
+    int opened_confirm = 0;
+    int rreq = atomic_exchange(&req_restart, RESTART_NONE);
+    if (rreq) {
 #ifdef __APPLE__
-        int ok = force || !atomic_load(&ux_confirm_quit);
-        if (!ok) {
-            int was_paused = sa_paused;
-            int was_auto = atomic_load(&focus_auto_paused);
-            in_quit_alert = 1;
-            if (!was_paused) sa_pause_set(1);
-            sa_cursor_set_focus(0);
-            ok = sa_mac_confirm_quit();
-            in_quit_alert = 0;
-            sa_clear_inputs();
-            sa_esc_reset();
-            if (!ok) {
-                atomic_store(&focus_auto_paused, was_auto);
-                if (!was_paused) {
-                    sa_pause_set(0);
-                    sa_cursor_set_focus(sa_mac_is_game_key());
-                } else {
-                    sa_cursor_set_focus(0);
-                }
+        if (rreq == RESTART_CONFIRM) {
+            if (sa_paused) {
+                sa_overlay_open_confirm_restart(0);
+                opened_confirm = 1;
+            } else {
+                pause_loop(0, 1);
             }
-        }
-        if (ok) {
-            sa_log("quitting cleanly by user request");
-            fflush(NULL);
-            exit(0);
+        } else {
+            sa_soft_reset_request();
+            if (sa_paused) atomic_store(&req_resume_after_restart, 1);
         }
 #else
-        (void)force;
+        sa_soft_reset_request();
+        if (sa_paused) atomic_store(&req_resume_after_restart, 1);
+#endif
+    }
+    if (atomic_exchange(&req_quit, 0)) {
+#ifdef __APPLE__
+        sa_log("quitting cleanly by user request");
+        fflush(NULL);
+        exit(0);
+#else
         extern void PostQuit(void);
         PostQuit();
 #endif
     }
+    return opened_confirm;
 }
+void sa_poll_host_actions(void) { (void)poll_host_actions(); }
 static void draw_frame(int dim, int from_resize);
 void sa_video_redraw(void) {
     if (!ctx || !backbuf || in_draw || in_scene) return;
@@ -647,14 +648,13 @@ void sa_video_redraw(void) {
 }
 static GLuint dim_prog;
 static const char *DIM_PS = "#version 330 core\nout vec4 o; void main(){ o=vec4(0.0,0.0,0.0,0.55); }\n";
-static void pause_loop(int auto_mode);
 static void poll_display_keys(void) {
     extern uint8_t sa_keys[256];
     static uint8_t k9, k8, k7, kfs;
     if (sa_input_capturing) return;
     if (sa_keys[0x78] && !k9) sa_video_set_crt((v_crt + 1) & 3);
     k9 = sa_keys[0x78];
-    if (sa_keys[0x77] && !k8) sa_video_set_nobezel(!v_nobezel);
+    if (sa_keys[0x77] && !k8 && !v_tate) sa_video_set_nobezel(!v_nobezel);
     k8 = sa_keys[0x77];
     if (sa_keys[0x76] && !k7) sa_video_set_tate(!v_tate);
     k7 = sa_keys[0x76];
@@ -666,6 +666,7 @@ static void present(void) {
     if (v_crt < 0) sa_ux_load();
     poll_display_keys();
     (void)sa_esc_handle(0);
+    { static int was_r = 1; int r = sa_reset_button(); if (r && !was_r) sa_request_restart(1); was_r = r; }
     sa_poll_host_actions();
 #ifndef __APPLE__
     if (v_fs != v_fs_applied) { SDL_SetWindowFullscreen(sa_window, v_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0); v_fs_applied = v_fs; }
@@ -684,8 +685,8 @@ static void present(void) {
     struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); double b = t1.tv_sec + t1.tv_nsec * 1e-9;
     if (perf && t_end > 0) { acc_cpu += a - t_end; acc_swap += b - a; if (++pn == 300) { sa_log("perf: game + render %.2f ms/frame, swap %.2f ms/frame", acc_cpu * 1000 / pn, acc_swap * 1000 / pn); acc_cpu = acc_swap = 0; pn = 0; } }
     limit_fps();
-    if (focus_lost_pending) { focus_lost_pending = 0; pause_loop(1); }
-    { static int was = 1; int d = sa_pause_button(); if ((d && !was) || req_pause_toggle) { req_pause_toggle = 0; pause_loop(0); d = 1; } was = d; }
+    if (focus_lost_pending) { focus_lost_pending = 0; pause_loop(1, 0); }
+    { static int was = 1; int d = sa_pause_button(); if ((d && !was) || req_pause_toggle) { req_pause_toggle = 0; pause_loop(0, 0); d = 1; } was = d; }
     { struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2); t_end = t2.tv_sec + t2.tv_nsec * 1e-9; }
     static unsigned n;
     if (++n == 1 || n % 600 == 0) {
@@ -694,26 +695,58 @@ static void present(void) {
     }
 }
 /* Pause: the game's main thread waits here (its clocks and sound stand still). */
-static void pause_loop(int auto_mode) {
+static void pause_loop(int auto_mode, int open_confirm) {
+    (void)auto_mode;
+    (void)open_confirm;
+    atomic_store(&req_resume_after_restart, 0);
     sa_pause_set(1);
+#ifdef __APPLE__
     sa_cursor_set_focus(0);
-    focus_auto_paused = auto_mode;
+    sa_overlay_open(auto_mode);
+    if (open_confirm) sa_overlay_open_confirm_restart(1);
+#else
+    sa_cursor_set_focus(0);
+#endif
     sync_menu();
     char title[256]; snprintf(title, sizeof title, "%s", SDL_GetWindowTitle(sa_window)); char t2[300]; snprintf(t2, sizeof t2, "%s - PAUSE", title); SDL_SetWindowTitle(sa_window, t2);
     extern uint8_t sa_keys[256]; extern void sa_pump_events(void);
     int was = 1;
+#ifndef __APPLE__
+    atomic_store(&focus_auto_paused, auto_mode ? 1 : 0);
+#endif
     for (;;) {
+        uint32_t ft0 = SDL_GetTicks();
         sa_pump_events();
         poll_display_keys();
+#ifdef __APPLE__
+        int ov_resume = sa_overlay_handle_pause();
+        int opened_confirm = poll_host_actions();
+        if (ov_resume && !opened_confirm) break;
+#else
         sa_poll_host_actions();
-        if (auto_mode && !focus_auto_paused) break;        /* focus regained */
+        if (auto_mode && !atomic_load(&focus_auto_paused)) break;
+#endif
+        if (atomic_exchange(&req_resume_after_restart, 0)) break;
         int d = sa_pause_button();
         if ((d && !was) || req_pause_toggle) { req_pause_toggle = 0; break; }
         was = d;
+#ifndef __APPLE__
         if (sa_esc_handle(1)) break;
-        draw_frame(1, 0); SDL_GL_SwapWindow(sa_window); SDL_Delay(16);
+#endif
+        draw_frame(1, 0); SDL_GL_SwapWindow(sa_window);
+        uint32_t elapsed = SDL_GetTicks() - ft0;
+        if (elapsed < 14) SDL_Delay(14 - elapsed); /* avoid stacking delay on top of vsync */
     }
-    focus_auto_paused = 0;
+#ifdef __APPLE__
+    sa_overlay_close();
+#else
+    atomic_store(&focus_auto_paused, 0);
+#endif
+    sa_clear_inputs();
+    sa_esc_sync();
+    sa_pause_wait_release();
+    sa_reset_wait_release();
+    sa_apm_latch_held();
     SDL_SetWindowTitle(sa_window, title);
     sa_pause_set(0);
 #ifdef __APPLE__
@@ -739,12 +772,17 @@ static void draw_frame(int dim, int from_resize) {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rot_o.tex, 0);
             rot_o.w = p->h; rot_o.h = p->w;
         }
-        if (!rot_prog) rot_prog = link2(compile(GL_VERTEX_SHADER, CRT_VS), compile(GL_FRAGMENT_SHADER, ROT_PS));
+        if (!rot_prog) {
+            rot_prog = link2(compile(GL_VERTEX_SHADER, CRT_VS), compile(GL_FRAGMENT_SHADER, ROT_PS));
+            rot_u_src = glGetUniformLocation(rot_prog, "uSrc");
+            rot_u_sz = glGetUniformLocation(rot_prog, "uSz");
+            rot_u_dir = glGetUniformLocation(rot_prog, "uDir");
+        }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rot_o.fbo); glViewport(0, 0, rot_o.w, rot_o.h);
         glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE); glColorMask(1, 1, 1, 1);
         glUseProgram(rot_prog); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, p->tex);
-        glUniform1i(glGetUniformLocation(rot_prog, "uSrc"), 0); glUniform2i(glGetUniformLocation(rot_prog, "uSz"), p->w, p->h);
-        glUniform1i(glGetUniformLocation(rot_prog, "uDir"), v_tate_dir);
+        glUniform1i(rot_u_src, 0); glUniform2i(rot_u_sz, p->w, p->h);
+        glUniform1i(rot_u_dir, v_tate_dir);
         glBindVertexArray(vao); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); glUseProgram(0);
         src = &rot_o;
     }
@@ -761,12 +799,19 @@ static void draw_frame(int dim, int from_resize) {
     glDisable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     if (v_crt > 0 && dw >= gw && dh >= gh) {
-        if (!crt_prog) crt_prog = link2(compile(GL_VERTEX_SHADER, CRT_VS), compile(GL_FRAGMENT_SHADER, CRT_PS));
+        if (!crt_prog) {
+            crt_prog = link2(compile(GL_VERTEX_SHADER, CRT_VS), compile(GL_FRAGMENT_SHADER, CRT_PS));
+            crt_u_src = glGetUniformLocation(crt_prog, "uSrc");
+            crt_u_tex = glGetUniformLocation(crt_prog, "uTex");
+            crt_u_grid = glGetUniformLocation(crt_prog, "uGrid");
+            crt_u_dst = glGetUniformLocation(crt_prog, "uDst");
+            crt_u_lvl = glGetUniformLocation(crt_prog, "uLvl");
+        }
         glUseProgram(crt_prog); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, src->tex);
-        glUniform1i(glGetUniformLocation(crt_prog, "uSrc"), 0);
-        glUniform2i(glGetUniformLocation(crt_prog, "uTex"), sw, sh); glUniform2i(glGetUniformLocation(crt_prog, "uGrid"), gw, gh);
-        glUniform4i(glGetUniformLocation(crt_prog, "uDst"), dx, dy, dw, dh); glUniform1i(glGetUniformLocation(crt_prog, "uLvl"), v_crt);
+        glUniform1i(crt_u_src, 0);
+        glUniform2i(crt_u_tex, sw, sh); glUniform2i(crt_u_grid, gw, gh);
+        glUniform4i(crt_u_dst, dx, dy, dw, dh); glUniform1i(crt_u_lvl, v_crt);
         glBindVertexArray(vao); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glUseProgram(0);                                             /* apply_state() reapplies everything on each draw */
     } else {
@@ -788,12 +833,15 @@ static void draw_frame(int dim, int from_resize) {
         /* vertical flip (top-to-bottom storage) */
         glBlitFramebuffer(0, 0, rw, rh, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, flt);
     }
-    if (dim) {   /* pause: darken the image */
+    if (dim) {   /* pause: darken the image, then draw the TATE-aware pause menu overlay */
         if (!dim_prog) dim_prog = link2(compile(GL_VERTEX_SHADER, CRT_VS), compile(GL_FRAGMENT_SHADER, DIM_PS));
         glUseProgram(dim_prog); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glBlendEquation(GL_FUNC_ADD);
         glBindVertexArray(vao); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glDisable(GL_BLEND); glUseProgram(0);
+#ifdef __APPLE__
+        sa_overlay_render(ww, wh, sa_video_is_tate_active(), v_tate_dir);
+#endif
     }
     if (!from_resize) { extern void sa_capture_check(void); sa_capture_check(); }
     in_draw = 0;

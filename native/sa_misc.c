@@ -93,7 +93,11 @@ static int16_t neg16(int v) { return (int16_t)(v <= -32767 ? 32767 : -v); }
  * SA_VPAD=1 (test): an SDL virtual gamepad fed by the network gamepad (SA_PADNET); SA_VPAD=2: same as a raw joystick. */
 #define MAXPADS 8
 static struct { SDL_GameController *gc; SDL_Joystick *js; SDL_JoystickID id; } pads[MAXPADS];
+static int pads_dirty = 1;
+static uint64_t mono_ns(void);
+void sa_pads_mark_dirty(void) { pads_dirty = 1; }
 static void pads_scan(void) {
+    pads_dirty = 0;
     for (int k = 0; k < MAXPADS; k++) {             /* unplugged */
         if (pads[k].gc && !SDL_GameControllerGetAttached(pads[k].gc)) { SDL_GameControllerClose(pads[k].gc); pads[k].gc = NULL; sa_log("gamepad %d unplugged", k); }
         if (pads[k].js && !SDL_JoystickGetAttached(pads[k].js)) { SDL_JoystickClose(pads[k].js); pads[k].js = NULL; sa_log("joystick %d unplugged", k); }
@@ -134,6 +138,11 @@ static void vpad_feed(void) {                       /* test only: SDL virtual pa
 }
 static int pad_state(uint32_t *btn, int16_t ax[4], uint8_t *lt, uint8_t *rt) {
     static int init, vpad;
+    static uint64_t last_ns, last_scan_ns;
+    static int cached_any;
+    static uint32_t cached_btn;
+    static uint8_t cached_lt, cached_rt;
+    static int16_t cached_ax[4];
     if (!init) {
         init = 1; vpad = getenv("SA_VPAD") != NULL;
         const char *e = getenv("SA_PADNET"); if (e && atoi(e) > 0) { pthread_t t; pthread_create(&t, NULL, netpad_main, (void *)(intptr_t)atoi(e)); }
@@ -141,13 +150,28 @@ static int pad_state(uint32_t *btn, int16_t ax[4], uint8_t *lt, uint8_t *rt) {
         int n = SDL_GameControllerAddMappingsFromFile(gcdb); if (n > 0) sa_log("gamecontrollerdb.txt: %d mappings (%s)", n, gcdb);
     }
     if (netpad.on && !vpad) { *btn = netpad.b; for (int i = 0; i < 4; i++) ax[i] = netpad.ax[i]; *lt = netpad.lt; *rt = netpad.rt; return 1; }
+    uint64_t now = mono_ns();
+    if (!pads_dirty && !vpad && last_ns && (now - last_ns) < 2000000ull) {
+        *btn = cached_btn; *lt = cached_lt; *rt = cached_rt;
+        for (int i = 0; i < 4; i++) ax[i] = cached_ax[i];
+        return cached_any;
+    }
     vpad_feed();
-    SDL_JoystickUpdate(); pads_scan();
+    SDL_JoystickUpdate();
+    if (pads_dirty || (now - last_scan_ns) > 500000000ull) {
+        pads_scan();
+        last_scan_ns = now;
+    }
     static const struct { int b; uint32_t m; } map[] = { { SDL_CONTROLLER_BUTTON_DPAD_UP, 1 }, { SDL_CONTROLLER_BUTTON_DPAD_DOWN, 2 }, { SDL_CONTROLLER_BUTTON_DPAD_LEFT, 4 },
         { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 8 }, { SDL_CONTROLLER_BUTTON_START, 0x10 }, { SDL_CONTROLLER_BUTTON_BACK, 0x20 }, { SDL_CONTROLLER_BUTTON_LEFTSTICK, 0x40 },
         { SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0x80 }, { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x100 }, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x200 },
-        { SDL_CONTROLLER_BUTTON_A, 0x1000 }, { SDL_CONTROLLER_BUTTON_B, 0x2000 }, { SDL_CONTROLLER_BUTTON_X, 0x4000 }, { SDL_CONTROLLER_BUTTON_Y, 0x8000 } };
-    static const uint32_t jsb[8] = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10 };   /* generic joystick buttons 1-8 */
+        { SDL_CONTROLLER_BUTTON_GUIDE, 0x400 },
+        { SDL_CONTROLLER_BUTTON_A, 0x1000 }, { SDL_CONTROLLER_BUTTON_B, 0x2000 }, { SDL_CONTROLLER_BUTTON_X, 0x4000 }, { SDL_CONTROLLER_BUTTON_Y, 0x8000 },
+        { SDL_CONTROLLER_BUTTON_TOUCHPAD, 0x10000u } };
+    static const uint32_t jsb[12] = {
+        0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10,
+        0x40, 0x80, 0x400, 0x10000u
+    };   /* generic joystick buttons 1-12 */
     int any = 0; *btn = 0; *lt = *rt = 0; for (int i = 0; i < 4; i++) ax[i] = 0;
 #define MAXAX(i, v) do { int16_t v_ = (int16_t)(v); if (abs(v_) > abs(ax[i])) ax[i] = v_; } while (0)
     for (int k = 0; k < MAXPADS; k++) {
@@ -161,12 +185,15 @@ static int pad_state(uint32_t *btn, int16_t ax[4], uint8_t *lt, uint8_t *rt) {
             if (l > *lt) *lt = l; if (r > *rt) *rt = r;
         } else if (j) {
             any = 1;
-            int nb = SDL_JoystickNumButtons(j); for (int i = 0; i < 8 && i < nb; i++) if (SDL_JoystickGetButton(j, i)) *btn |= jsb[i];
+            int nb = SDL_JoystickNumButtons(j); for (int i = 0; i < 12 && i < nb; i++) if (SDL_JoystickGetButton(j, i)) *btn |= jsb[i];
             if (SDL_JoystickNumHats(j) > 0) { uint8_t h = SDL_JoystickGetHat(j, 0); if (h & SDL_HAT_UP) *btn |= 1; if (h & SDL_HAT_DOWN) *btn |= 2; if (h & SDL_HAT_LEFT) *btn |= 4; if (h & SDL_HAT_RIGHT) *btn |= 8; }
             if (SDL_JoystickNumAxes(j) >= 2) { MAXAX(0, SDL_JoystickGetAxis(j, 0)); MAXAX(1, neg16(SDL_JoystickGetAxis(j, 1))); }
         }
     }
 #undef MAXAX
+    cached_any = any; cached_btn = *btn; cached_lt = *lt; cached_rt = *rt;
+    for (int i = 0; i < 4; i++) cached_ax[i] = ax[i];
+    last_ns = now;
     return any;
 }
 static void XInputGetState_(void) {
@@ -177,7 +204,7 @@ static void XInputGetState_(void) {
      * would reinterpret the config.txt numbers; so it stays "unplugged" (SA_XINPUT=1 to re-enable it) */
     static int xi = -1; if (xi < 0) xi = getenv("SA_XINPUT") != NULL;
     if (idx != 0 || !xi || !pad_state(&b, ax, &lt, &rt)) { RET_STD(2, 1167); return; }
-    static uint32_t pkt; wr32(st, ++pkt); wr16(st + 4, (uint16_t)b); wr8(st + 6, lt); wr8(st + 7, rt);
+    static uint32_t pkt; wr32(st, ++pkt); wr16(st + 4, (uint16_t)(b & 0xFFFFu)); wr8(st + 6, lt); wr8(st + 7, rt);
     for (int i = 0; i < 4; i++) wr16(st + 8 + 2 * i, (uint16_t)ax[i]);
     RET_STD(2, 0);
 }
@@ -256,68 +283,104 @@ void sa_keys_save(void) {
     sa_ini_set_ints("keys", kvs, SA_ACT_N * 2);
 }
 static int pad_bit_of(int code, uint32_t b, uint8_t lt, uint8_t rt) {
-    static const uint16_t xb[15] = { 0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x1000, 0x2000, 0x4000, 0x8000 };
-    if (code >= 1 && code <= 14) return (b & xb[code]) != 0;
+    static const uint32_t xb[SA_PAD_MAX + 1] = {
+        0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200,
+        0x1000, 0x2000, 0x4000, 0x8000, 0, 0,
+        0x400, 0x10000u
+    };
     if (code == 15) return lt > 128;
     if (code == 16) return rt > 128;
+    if (code >= 1 && code <= SA_PAD_MAX) return (b & xb[code]) != 0;
     return 0;
 }
-int sa_pad_poll_pressed_mask(void) {
+static uint32_t pad_mask_of(uint32_t b, uint8_t lt, uint8_t rt) {
+    uint32_t m = 0;
+    for (int c = 1; c <= SA_PAD_MAX; c++) if (pad_bit_of(c, b, lt, rt)) m |= (1u << c);
+    return m;
+}
+int sa_pad_poll_snapshot(uint32_t *mask, int16_t *lx, int16_t *ly) {
     uint32_t b = 0; int16_t ax[4] = { 0 }; uint8_t lt = 0, rt = 0;
-    if (!pad_state(&b, ax, &lt, &rt)) return 0;
-    int mask = 0;
-    for (int c = 1; c <= 16; c++) if (pad_bit_of(c, b, lt, rt)) mask |= (1 << c);
+    if (!pad_state(&b, ax, &lt, &rt)) {
+        if (mask) *mask = 0;
+        if (lx) *lx = 0;
+        if (ly) *ly = 0;
+        return 0;
+    }
+    if (mask) *mask = pad_mask_of(b, lt, rt);
+    if (lx) *lx = ax[0];
+    if (ly) *ly = ax[1];
+    return 1;
+}
+uint32_t sa_pad_poll_pressed_mask(void) {
+    uint32_t mask = 0;
+    (void)sa_pad_poll_snapshot(&mask, NULL, NULL);
     return mask;
 }
 const char *sa_pad_code_name(int code) {
-    static const char *names[17] = {
+    static const char *names[SA_PAD_MAX + 1] = {
         "—", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right",
         "Start / Options", "Back / Share", "L3", "R3",
         "LB / L1", "RB / R1", "A / Cross", "B / Circle",
-        "X / Square", "Y / Triangle", "LT / L2", "RT / R2"
+        "X / Square", "Y / Triangle", "LT / L2", "RT / R2",
+        "Guide / PS", "Touchpad"
     };
-    return (code >= 0 && code <= 16) ? names[code] : "—";
+    return (code >= 0 && code <= SA_PAD_MAX) ? names[code] : "—";
 }
-static int key_action_down(int act, const uint8_t *scan) {
+static int key_action_down(int act, const uint8_t *scan, int scan_len) {
     for (int s = 0; s < 2; s++) {
         int sc = sa_keybinds[act][s];
-        if (sc <= 0 || sc >= SDL_NUM_SCANCODES) continue;
+        if (sc <= 0 || sc >= scan_len) continue;
         if (!scan[sc]) continue;
         if (sc == SDL_SCANCODE_RETURN && (SDL_GetModState() & KMOD_ALT)) continue; /* Alt+Enter = fullscreen */
         return 1;
     }
     return 0;
 }
-/* Single shared Esc edge detector so resuming from Pause with Esc cannot immediately re-pause. */
+/* Single shared Esc edge detector so resuming from Pause or cancelling rebind with Esc cannot re-fire. */
 static uint8_t esc_was;
 void sa_esc_reset(void) { esc_was = 0; }
+void sa_esc_sync(void) {
+    extern uint8_t sa_keys[256];
+    int cnt = 0;
+    const Uint8 *ks = SDL_GetKeyboardState(&cnt);
+    uint8_t held = (SDL_SCANCODE_ESCAPE < cnt && ks[SDL_SCANCODE_ESCAPE]) ? 1 : 0;
+    esc_was = held;
+    sa_keys[0x1B] = held;
+}
 int sa_esc_handle(int in_pause) {
     extern uint8_t sa_keys[256];
     uint8_t now = sa_input_capturing ? 0 : sa_keys[0x1B];
     int edge = now && !esc_was;
     esc_was = now;
     if (!edge) return 0;
-    if (sa_ux_get_esc_mode() == 1) {
-        sa_request_quit(0);
-        return 0;
-    }
-    if (sa_video_get_fullscreen()) {
-        sa_video_toggle_fullscreen();
-        return 0;
-    }
     if (in_pause) return 1;
     sa_request_pause_toggle();
     return 0;
 }
 
-int sa_pause_button(void) {
+static int host_btn_poll(int act, int pad_slot, int *armed) {
     if (sa_input_capturing) return 0;
     extern int sa_padmap[6];
     extern uint8_t sa_scan[];
-    if (key_action_down(SA_ACT_PAUSE, sa_scan)) return 1;
-    uint32_t b; int16_t ax[4]; uint8_t lt, rt; int x = sa_padmap[4];
-    return x >= 1 && x <= 16 && pad_state(&b, ax, &lt, &rt) && pad_bit_of(x, b, lt, rt);
+    int down = key_action_down(act, sa_scan, SDL_NUM_SCANCODES);
+    if (!down && !*armed) {
+        int cnt = 0;
+        const Uint8 *ks = SDL_GetKeyboardState(&cnt);
+        down = key_action_down(act, ks, cnt);
+    }
+    if (!down) {
+        uint32_t b; int16_t ax[4]; uint8_t lt, rt; int x = sa_padmap[pad_slot];
+        down = (x >= 1 && x <= SA_PAD_MAX && pad_state(&b, ax, &lt, &rt) && pad_bit_of(x, b, lt, rt));
+    }
+    if (!down) { *armed = 1; return 0; }
+    return *armed ? 1 : 0;
 }
+static int pause_armed = 1;
+void sa_pause_wait_release(void) { pause_armed = 0; }
+int sa_pause_button(void) { return host_btn_poll(SA_ACT_PAUSE, 4, &pause_armed); }
+static int reset_armed;
+void sa_reset_wait_release(void) { reset_armed = 0; }
+int sa_reset_button(void) { return host_btn_poll(SA_ACT_RESET, 5, &reset_armed); }
 
 /* ---------- D3DX: math (4x4 float matrices, row-major) ---------- */
 static void ld(uint32_t p, float m[16]) { memcpy(m, MEM + p, 64); }
@@ -370,10 +433,35 @@ static void D3DXVec3Project_(void) {   /* out, v, viewport, proj, view, world */
 /* ---------- APM3 (cabinet): same behavior as the native apm_x86.dll DLL ---------- */
 extern uint8_t sa_keys[256];
 static uint32_t apm_cur, apm_prev; static int apm_exit;
+static uint32_t apm_ignore_pad_mask; /* buttons held when leaving Pause Menu: ignored until released */
+static int apm_ignore_stick;
+static uint8_t apm_ignore_scan[SDL_NUM_SCANCODES];
+int sa_key_is_latched(int sc) {
+    if (sc <= 0 || sc >= SDL_NUM_SCANCODES) return 0;
+    if (!apm_ignore_scan[sc]) return 0;
+    int cnt = 0;
+    const Uint8 *ks = SDL_GetKeyboardState(&cnt);
+    if (sc >= cnt || !ks[sc]) { apm_ignore_scan[sc] = 0; return 0; }
+    return 1;
+}
+void sa_apm_latch_held(void) {
+    uint32_t b = 0; int16_t ax[4] = { 0 }; uint8_t lt = 0, rt = 0;
+    if (pad_state(&b, ax, &lt, &rt)) {
+        apm_ignore_pad_mask = pad_mask_of(b, lt, rt);
+        apm_ignore_stick = (abs(ax[0]) > 16000 || abs(ax[1]) > 16000);
+    } else {
+        apm_ignore_pad_mask = 0;
+        apm_ignore_stick = 0;
+    }
+    int cnt = 0;
+    const Uint8 *ks = SDL_GetKeyboardState(&cnt);
+    for (int sc = 0; sc < SDL_NUM_SCANCODES; sc++) apm_ignore_scan[sc] = (sc < cnt && ks[sc]) ? 1 : 0;
+    apm_cur = apm_prev = 0;
+}
 static uint32_t wstr(const char *s) { return g_wstrdup(s); }
 static void apm_poll(void) {
     apm_prev = apm_cur; apm_cur = 0; uint32_t b; int16_t ax[4]; uint8_t lt, rt;
-    if (sa_input_capturing) return;
+    if (sa_input_capturing || sa_is_paused()) return;
 #define PRESS(n) (apm_cur |= 1u << ((n) + 1))
     /* Cabinet inputs (Input_isOn(n+1)): 1-4 D-pad, 5 Start, 6-13 buttons 1 to 8 ("決定 : ボタン1" = 6).
      * The game reads Shot / Power-up / Semi-auto / Blow / Pause / Reset from cabinet buttons 1 to 6 (config.txt fixed
@@ -381,21 +469,36 @@ static void apm_poll(void) {
     extern int sa_padmap[6];
     extern int sa_pad_start;
     if (pad_state(&b, ax, &lt, &rt)) {
+        uint32_t cur_mask = pad_mask_of(b, lt, rt);
+        apm_ignore_pad_mask &= cur_mask; /* once released, allow normally */
+        if (apm_ignore_stick && abs(ax[0]) <= 16000 && abs(ax[1]) <= 16000) apm_ignore_stick = 0;
+        uint32_t eff_mask = cur_mask & ~apm_ignore_pad_mask;
         if (b || lt > 128 || rt > 128 || abs(ax[0]) > 16000 || abs(ax[1]) > 16000) sa_cursor_on_input();
-        if (b & 1) PRESS(1); if (b & 2) PRESS(2); if (b & 4) PRESS(3); if (b & 8) PRESS(4);
-        if (pad_bit_of(sa_pad_start, b, lt, rt)) PRESS(5);
-        for (int f = 0; f < 6; f++) { int x = sa_padmap[f]; if (f != 4 && x >= 1 && x <= 16 && pad_bit_of(x, b, lt, rt)) PRESS(6 + f); }   /* f 4 = Pause: handled by the port */
+        if (eff_mask & (1u << 1)) PRESS(1); if (eff_mask & (1u << 2)) PRESS(2);
+        if (eff_mask & (1u << 3)) PRESS(3); if (eff_mask & (1u << 4)) PRESS(4);
+        if (sa_pad_start >= 1 && sa_pad_start <= SA_PAD_MAX && (eff_mask & (1u << sa_pad_start))) PRESS(5);
+        for (int f = 0; f < 4; f++) { int x = sa_padmap[f]; if (x >= 1 && x <= SA_PAD_MAX && (eff_mask & (1u << x))) PRESS(6 + f); }   /* f 4/5 = Pause/Reset: handled by the host */
         /* left stick = D-pad (same directions) */
-        if (ax[1] > 16000) PRESS(1); if (ax[1] < -16000) PRESS(2); if (ax[0] < -16000) PRESS(3); if (ax[0] > 16000) PRESS(4);
+        if (!apm_ignore_stick) {
+            if (ax[1] > 16000) PRESS(1); if (ax[1] < -16000) PRESS(2); if (ax[0] < -16000) PRESS(3); if (ax[0] > 16000) PRESS(4);
+        }
     }
     extern uint8_t sa_scan[];
     static const struct { int act, n; } act_cab[] = {
         { SA_ACT_UP, 1 }, { SA_ACT_DOWN, 2 }, { SA_ACT_LEFT, 3 }, { SA_ACT_RIGHT, 4 },
         { SA_ACT_START, 5 }, { SA_ACT_SHOT, 6 }, { SA_ACT_POWERUP, 7 }, { SA_ACT_RAPID, 8 },
-        { SA_ACT_BLOW, 9 }, { SA_ACT_RESET, 11 }
+        { SA_ACT_BLOW, 9 }
     };
     for (unsigned k = 0; k < sizeof act_cab / sizeof *act_cab; k++) {
-        if (key_action_down(act_cab[k].act, sa_scan)) { PRESS(act_cab[k].n); sa_cursor_on_input(); }
+        int act = act_cab[k].act, hit = 0;
+        for (int s = 0; s < 2; s++) {
+            int sc = sa_keybinds[act][s];
+            if (sc <= 0 || sc >= SDL_NUM_SCANCODES || !sa_scan[sc]) continue;
+            if (sc == SDL_SCANCODE_RETURN && (SDL_GetModState() & KMOD_ALT)) continue;
+            if (sa_key_is_latched(sc)) continue;
+            hit = 1; break;
+        }
+        if (hit) { PRESS(act_cab[k].n); sa_cursor_on_input(); }
     }
     static int kt = -1; if (kt < 0) kt = getenv("SA_KEYTEST") != NULL;
     if (kt) for (int f = 0; f < 12; f++) if (sa_keys[0x70 + f]) PRESS(3 + f);
@@ -455,7 +558,57 @@ static void keycfg_fix(void) {
             sa_log("key config: action %d moved from button %u to button %d", i + 1, v[i], b); wr32(arr[a] + 4 * i, (uint32_t)b); used |= 1 << b; break; }
     }
 }
-static void Core_execute(void) { sa_game_frame++; apm_poll(); aime_skip(); keycfg_fix(); RET_STD(0, 1); }
+static int soft_reset_req;
+void sa_soft_reset_request(void) { soft_reset_req = 1; }
+static void soft_reset_run(void) {
+    extern void f_004216e0(void);
+    extern void f_00405530(void);
+    extern void f_00404060(void);
+    extern void f_0042b130(void);
+    extern void f_0041e230(void);
+    uint32_t scene = rd32(0xff0ec4u);
+    if (scene < 0x10000u) {
+        sa_log("soft reset: scene not ready, falling back to execv restart");
+        sa_restart_now();
+        return;
+    }
+    sa_log("soft reset: returning to title (scene=0x%08x prev_state=0x%x mode=0x%x aime=0x%x)",
+           scene, rd32(scene + 0x28u), rd32(0x10367b0u), rd32(0x8efa30u));
+    CPU save = cpu;
+    /* Stop BGM/SE and release active stage sound/effect banks (same path as Game Over -> Title). */
+    push32(0xFFFFFFF0u); f_004216e0();
+    push32(0xFFFFFFF0u); f_00405530();
+    if (cpu.eax > 0x10000u) {
+        cpu.ecx = cpu.eax;
+        push32(0xFFFFFFF0u); f_00404060();
+    }
+    uint32_t stage_idx = rd32(0xec32dcu);
+    if (stage_idx <= 5u) {
+        cpu.ecx = stage_idx;
+        cpu.edx = 0;
+        push32(0xFFFFFFF0u); f_0042b130();
+    }
+    /* Destroy all non-persistent tasks except the scene manager itself. */
+    cpu.ecx = scene;
+    push32(0xFFFFFFF0u); f_0041e230();
+    cpu = save;
+
+    start_win = 0; start_n = 0; start_prev = 0;
+    wr32(0x8efa30u, 0);
+    wr32(0x104c3e4u, 0);
+    wr32(0xec32c0u, 1);
+    wr32(0xec32d0u, 0);
+    wr32(0x10367b0u, 0);
+    wr32(0xff0ec0u, 0);
+    wr32(scene + 0x28u, 0xc8u);
+    sa_clear_inputs();
+    sa_apm_latch_held();
+    sa_reset_wait_release();
+}
+static void Core_execute(void) {
+    if (soft_reset_req) { soft_reset_req = 0; soft_reset_run(); }
+    sa_game_frame++; apm_poll(); aime_skip(); keycfg_fix(); RET_STD(0, 1);
+}
 static void Core_exitGame(void) { sa_log("APM: Core_exitGame(%u) (called from %08x)", ARG(0), rd32(cpu.esp)); fflush(NULL); exit(0); }
 static void Input_isOn(void) { RET_STD(1, bit(apm_cur, ARG(0))); }
 static void Credit_toString(void) { static uint32_t s; if (!s) s = wstr("FREE PLAY"); RET_STD(0, s); }

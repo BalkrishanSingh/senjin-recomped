@@ -56,8 +56,14 @@ static void DI_GetDeviceStatus(void) { RET_STD(2, 1); }          /* DI_NOTATTACH
 static void KB_GetDeviceState(void) {   /* this, cbData, lpvData */
     uint32_t n = ARG(1), p = ARG(2); if (n > 256) n = 256;
     memset(MEM + p, 0, n);
+    if (sa_is_paused() || sa_input_capturing) { RET_STD(3, 0); return; }
     int cnt = 0; const Uint8 *ks = SDL_GetKeyboardState(&cnt);
-    for (int sc = 0; sc < cnt; sc++) if (ks[sc]) { uint8_t d = dik_of(sc); if (d && d < n) wr8(p + d, 0x80); }
+    for (int sc = 0; sc < cnt; sc++) {
+        if (ks[sc] && !sa_key_is_latched(sc)) {
+            uint8_t d = dik_of(sc);
+            if (d && d < n) wr8(p + d, 0x80);
+        }
+    }
     RET_STD(3, 0);
 }
 static void KB_GetDeviceData(void) { if (ARG(3)) wr32(ARG(3), 0); RET_STD(5, 0); }   /* no event buffer */

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <time.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ static pthread_mutex_t cblk;                /* recursive: DestroyVoice waits for
 static uint32_t vt_engine, vt_master, vt_submix, vt_source, engine_obj, engine_cb[4];
 static int engine_running = 1, master = -1;
 static SDL_AudioDeviceID dev;
-static pthread_t mixer; static int mixer_on;
+static pthread_t mixer; static int mixer_on; static _Atomic int mixer_stop;
 
 static float f32(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
 static uint32_t u32f(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
@@ -251,6 +252,7 @@ static void *mixer_main(void *arg) {
     thread_setup_current(thread_alloc_slot()); wr32(cpu.fs_base + 0x24, 3000);
     double t0 = sa_clock_ns() * 1e-9; uint64_t done = 0;
     for (;;) {
+        if (atomic_load(&mixer_stop)) break;
         if (sa_paused) { if (dev) SDL_ClearQueuedAudio(dev); usleep(5000); continue; }   /* pause: nothing mixed, no callback */
         if (dev) {
             if (SDL_GetQueuedAudioSize(dev) > 4 * QUANTUM * 2 * sizeof(float)) { usleep(2000); continue; }
@@ -273,6 +275,19 @@ static void start_output(void) {
     sa_log("native XAudio2: output %s", dev ? SDL_GetCurrentAudioDriver() : "none (mixing paced on the clock)");
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);
     pthread_create(&mixer, &at, mixer_main, NULL);
+}
+void sa_audio_shutdown(void) {
+    if (mixer_on) {
+        atomic_store(&mixer_stop, 1);
+        pthread_join(mixer, NULL);
+        mixer_on = 0;
+    }
+    if (dev) {
+        SDL_PauseAudioDevice(dev, 1);
+        SDL_ClearQueuedAudio(dev);
+        SDL_CloseAudioDevice(dev);
+        dev = 0;
+    }
 }
 
 /* ---------- IXAudio2 ---------- */

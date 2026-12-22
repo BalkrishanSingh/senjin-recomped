@@ -26,6 +26,7 @@ extern char sa_data_dir[1024], sa_cache_dir[1024], sa_log_dir[1024], sa_ffmpeg_b
 typedef struct { const char *key; int val; } sa_ini_kv;
 void sa_paths_init(const char *cli_dir);
 void sa_log_open(void);
+void sa_log_close(void);
 const char *sa_ini_path(void);
 const char *sa_cfg_path(void);
 void sa_read_path(const char *rel, char *out, size_t n);
@@ -40,6 +41,14 @@ enum {
     SA_ACT_START, SA_ACT_SHOT, SA_ACT_POWERUP, SA_ACT_RAPID,
     SA_ACT_BLOW, SA_ACT_PAUSE, SA_ACT_RESET, SA_ACT_N
 };
+enum {
+    SA_OV_RK_NORMAL = 0,
+    SA_OV_RK_CYCLE  = 1,
+    SA_OV_RK_DANGER = 2,
+    SA_OV_RK_MUTED  = 3,
+    SA_OV_RK_BIND   = 4,
+};
+#define SA_PAD_MAX 18
 extern const int SA_PADMAP_DEFAULTS[6];
 extern int sa_padmap[6];
 extern int sa_pad_start;
@@ -49,10 +58,21 @@ void sa_config_save_padmap(void);
 void sa_keys_load(void);
 void sa_keys_save(void);
 void sa_keys_reset_defaults(void);
-int sa_pad_poll_pressed_mask(void);
+uint32_t sa_pad_poll_pressed_mask(void);
+int sa_pad_poll_snapshot(uint32_t *mask, int16_t *lx, int16_t *ly);
+void sa_pads_mark_dirty(void);
 const char *sa_pad_code_name(int code);
+#ifdef __APPLE__
+int sa_sdl_btn_to_pad_code(int b);
+int sa_joy_btn_to_pad_code(int jb);
+#endif
 void sa_clear_inputs(void);
+void sa_apm_latch_held(void);
+int sa_key_is_latched(int sc);
+void sa_pause_wait_release(void);
+void sa_reset_wait_release(void);
 void sa_esc_reset(void);
+void sa_esc_sync(void);
 int sa_esc_handle(int in_pause);
 int sa_video_get_crt(void);
 void sa_video_set_crt(int lvl);
@@ -62,6 +82,7 @@ int sa_video_get_tate(void);
 void sa_video_set_tate(int on);
 int sa_video_get_tate_dir(void);
 void sa_video_set_tate_dir(int dir);
+int sa_video_is_tate_active(void);
 int sa_video_get_latency(void);
 void sa_video_set_latency(int lat);
 int sa_video_get_intscale(void);
@@ -73,30 +94,38 @@ void sa_video_set_fullscreen(int on, int from_os);
 void sa_video_toggle_fullscreen(void);
 void sa_video_redraw(void);
 void sa_request_pause_toggle(void);
-void sa_request_quit(int force);
+void sa_request_restart(int force);
+void sa_soft_reset_request(void);
+void sa_request_quit(void);
+void sa_restart_now(void);
+void sa_audio_shutdown(void);
 int sa_is_paused(void);
 void sa_cursor_on_input(void);
 void sa_cursor_on_mouse(void);
 void sa_cursor_set_focus(int focused);
-int sa_ux_get_esc_mode(void);
-void sa_ux_set_esc_mode(int mode);
-int sa_ux_get_confirm_quit(void);
-void sa_ux_set_confirm_quit(int on);
-int sa_ux_get_auto_pause(void);
-void sa_ux_set_auto_pause(int on);
 int sa_ux_get_aime(void);
-void sa_ux_set_aime(int on);
 void sa_ux_load(void);
 void sa_poll_host_actions(void);
 void sa_focus_lost(void);
 void sa_focus_gained(void);
 #ifdef __APPLE__
+void sa_overlay_render(int ww, int wh, int tate, int tate_dir);
+int sa_overlay_handle_pause(void);
+void sa_overlay_open(int auto_mode);
+void sa_overlay_open_confirm_restart(int resume_on_cancel);
+void sa_overlay_close(void);
+void sa_overlay_mark_dirty(void);
+void sa_overlay_row_layout(int count, float *start_y, float *row_h);
 void sa_mac_toggle_fullscreen(void);
 void sa_mac_update_menu(void);
-int sa_mac_confirm_quit(void);
 int sa_mac_is_fullscreen(void);
 int sa_mac_is_game_key(void);
-void sa_mac_on_pad_button(int code);
+void sa_mac_open_url_path(const char *path);
+void sa_mac_draw_overlay_rgba(int w, int h, uint8_t *rgba,
+                              const char *title, const char *subtitle,
+                              const char *const *labels, const char *const *values,
+                              const int *kinds, int count, int sel, int hover,
+                              int capturing, const char *footer);
 #endif
 
 /* ---- game memory ---- */
@@ -118,6 +147,7 @@ extern volatile int sa_paused;
 uint64_t sa_clock_ns(void);                            /* game clock: monotonic, stands still while paused */
 void sa_pause_set(int on);
 int sa_pause_button(void);                             /* pause control held (gamepad "Pause" button, P, Pause key) */
+int sa_reset_button(void);                             /* reset control held (gamepad "Reset" button, Reset key) */
 
 /* ---- loader ---- */
 uint32_t pe_load(const char *path);                    /* returns the entry point */

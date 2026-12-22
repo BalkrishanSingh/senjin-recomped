@@ -70,6 +70,16 @@ void sa_log_open(void) {
 #endif
 }
 
+void sa_log_close(void) {
+    pthread_mutex_lock(&log_lk);
+    if (log_fp) {
+        fflush(log_fp);
+        fclose(log_fp);
+        log_fp = NULL;
+    }
+    pthread_mutex_unlock(&log_lk);
+}
+
 void sa_log_write(const char *line, int fatal) {
     pthread_mutex_lock(&log_lk);
     if (fatal) fputs("FATAL: ", stderr);

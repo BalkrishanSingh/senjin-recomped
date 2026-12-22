@@ -6,6 +6,7 @@
 #ifdef __APPLE__
 void sa_mac_setup(SDL_Window *win);
 void sa_mac_on_window_shown(void);
+void sa_overlay_on_sdl_event(const SDL_Event *e);
 #endif
 
 extern void call_ind(uint32_t);
@@ -128,7 +129,8 @@ static int vk_of(SDL_Keycode k) {
 uint8_t sa_keys[256];                       /* keyboard state (GetAsyncKeyState, inputs) */
 uint8_t sa_scan[SDL_NUM_SCANCODES];         /* physical keys (cabinet inputs: same places on every layout) */
 void sa_clear_inputs(void) { memset(sa_keys, 0, sizeof sa_keys); memset(sa_scan, 0, sizeof sa_scan); }
-static int sdl_btn_to_pad_code(int b) {
+#ifdef __APPLE__
+int sa_sdl_btn_to_pad_code(int b) {
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP: return 1;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return 2;
@@ -144,39 +146,46 @@ static int sdl_btn_to_pad_code(int b) {
     case SDL_CONTROLLER_BUTTON_B: return 12;
     case SDL_CONTROLLER_BUTTON_X: return 13;
     case SDL_CONTROLLER_BUTTON_Y: return 14;
+    case SDL_CONTROLLER_BUTTON_GUIDE: return 17;
+    case SDL_CONTROLLER_BUTTON_TOUCHPAD: return 18;
     default: return 0;
     }
 }
+int sa_joy_btn_to_pad_code(int jb) {
+    static const int jcodes[12] = { 11, 12, 13, 14, 9, 10, 6, 5, 7, 8, 17, 18 };
+    return (jb >= 0 && jb < 12) ? jcodes[jb] : 0;
+}
+#endif
 static int handle_event_common(const SDL_Event *e, uint32_t *m, uint32_t *wp, uint32_t *lp) {
     *m = 0; *wp = 0; *lp = 0;
     switch (e->type) {
     case SDL_QUIT:
-        sa_request_quit(0);
+        sa_request_quit();
         return 0;
     case SDL_MOUSEMOTION:
         sa_cursor_on_mouse();
+#ifdef __APPLE__
+        if (sa_is_paused()) sa_overlay_on_sdl_event(e);
+#endif
+        return 0;
+    case SDL_CONTROLLERDEVICEADDED:
+    case SDL_CONTROLLERDEVICEREMOVED:
+    case SDL_JOYDEVICEADDED:
+    case SDL_JOYDEVICEREMOVED:
+        sa_pads_mark_dirty();
         return 0;
 #ifdef __APPLE__
     case SDL_CONTROLLERBUTTONDOWN:
-        if (sa_input_capturing) {
-            int code = sdl_btn_to_pad_code(e->cbutton.button);
-            if (code) sa_mac_on_pad_button(code);
-        }
-        return 0;
     case SDL_CONTROLLERAXISMOTION:
-        if (sa_input_capturing && e->caxis.value > 16384) {
-            if (e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) sa_mac_on_pad_button(15);
-            else if (e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) sa_mac_on_pad_button(16);
-        }
-        return 0;
     case SDL_JOYBUTTONDOWN:
-        if (sa_input_capturing && !SDL_IsGameController(e->jbutton.which)) {
-            static const int jcodes[8] = { 11, 13, 12, 14, 9, 10, 6, 5 };
-            if (e->jbutton.button < 8) sa_mac_on_pad_button(jcodes[e->jbutton.button]);
-        }
+    case SDL_MOUSEBUTTONDOWN:
+        if (sa_is_paused()) sa_overlay_on_sdl_event(e);
         return 0;
 #endif
     case SDL_KEYDOWN: case SDL_KEYUP: {
+#ifdef __APPLE__
+        if (sa_is_paused() && e->type == SDL_KEYDOWN) sa_overlay_on_sdl_event(e);
+#endif
         if (sa_input_capturing) return 0;
 #ifdef __APPLE__
         if (e->type == SDL_KEYDOWN && (e->key.keysym.mod & KMOD_GUI)) {
@@ -192,6 +201,7 @@ static int handle_event_common(const SDL_Event *e, uint32_t *m, uint32_t *wp, ui
         int vk = vk_of(e->key.keysym.sym);
         if (!vk) return 0;
         sa_keys[vk] = (e->type == SDL_KEYDOWN);
+        if (sa_is_paused()) return 0; /* never leak Pause/Settings keystrokes into the game */
         if (e->type == SDL_KEYDOWN && vk != 0x1B && vk != 0x76 && vk != 0x77 && vk != 0x78 && vk != 0x7A) sa_cursor_on_input();
         *m = e->type == SDL_KEYDOWN ? 0x0100 : 0x0101;
         *wp = (uint32_t)vk;
@@ -200,7 +210,7 @@ static int handle_event_common(const SDL_Event *e, uint32_t *m, uint32_t *wp, ui
     }
     case SDL_WINDOWEVENT:
         if (e->window.event == SDL_WINDOWEVENT_CLOSE) {
-            sa_request_quit(0);
+            sa_request_quit();
         } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
             sa_cursor_set_focus(1);
 #ifndef __APPLE__
@@ -358,6 +368,10 @@ void user32_register(void) {
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER)) sa_log("SDL_Init: %s", SDL_GetError());
