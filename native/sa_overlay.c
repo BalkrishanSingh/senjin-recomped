@@ -33,10 +33,13 @@ static int g_hover = -1;
 static int g_dirty = 1;
 static int g_ev_dy, g_ev_dx, g_ev_ok, g_ev_back;
 static int g_ev_click, g_ev_rclick;
+static int g_mouse_x, g_mouse_y, g_mouse_moved;
+static int g_click_x, g_click_y;
 
 static void clear_events(void) {
     g_ev_dy = g_ev_dx = g_ev_ok = g_ev_back = 0;
     g_ev_click = g_ev_rclick = 0;
+    g_mouse_moved = 0;
 }
 
 static void goto_page(int page) {
@@ -65,7 +68,6 @@ static GLuint g_tex, g_prog, g_vao, g_vbo;
 static GLint g_u_tex = -1;
 
 /* Pending discrete events fed by sa_overlay_on_sdl_event() */
-static int g_mouse_x, g_mouse_y, g_mouse_moved;
 static int g_cap_key_sc, g_cap_key_clear, g_cap_key_cancel, g_cap_pad_code;
 
 static const char *ACT_LABELS[SA_ACT_N] = {
@@ -213,7 +215,7 @@ static int build_rows(ov_row *rows, char *title, size_t tn, char *sub, size_t sn
             snprintf(footer, fn, "Press any %s   ·   Esc cancels   ·   Delete clears",
                      g_ctl_mode == 0 ? "controller button" : "key");
         } else {
-            snprintf(sub, sn, "Includes Touchpad & Guide / PS");
+            snprintf(sub, sn, "Saved immediately · applies live");
             snprintf(footer, fn, "←→ Input Slot   ↩ / A Rebind   Esc / B Back");
         }
 
@@ -269,6 +271,19 @@ static void start_capture(int act) {
     sa_log("overlay: capture start for %s (mode=%d, prevMask=0x%x)", ACT_LABELS[act], g_ctl_mode, g_cap_prev_pad);
 }
 
+static void seed_mouse_pos(void) {
+    extern SDL_Window *sa_window;
+    if (sa_window) {
+        int gx = 0, gy = 0, wx = 0, wy = 0;
+        SDL_GetGlobalMouseState(&gx, &gy);
+        SDL_GetWindowPosition(sa_window, &wx, &wy);
+        g_mouse_x = gx - wx;
+        g_mouse_y = gy - wy;
+    } else {
+        SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    }
+}
+
 static void stop_capture(void) {
     if (!g_capturing) return;
     g_capturing = 0;
@@ -279,7 +294,8 @@ static void stop_capture(void) {
     sa_pause_wait_release();
     sa_reset_wait_release();
     sa_esc_sync();
-    g_ev_dy = g_ev_dx = g_ev_ok = g_ev_back = 0;
+    clear_events();
+    seed_mouse_pos();
     g_dirty = 1;
 }
 
@@ -295,7 +311,7 @@ void sa_overlay_open(int auto_mode) {
     g_cap_act = -1;
     sa_input_capturing = 0;
     g_pad_wait_release = 1;
-    g_mouse_moved = 0;
+    seed_mouse_pos();
 }
 
 void sa_overlay_open_confirm_restart(int resume_on_cancel) {
@@ -331,18 +347,30 @@ void sa_overlay_close(void) {
 
 void sa_overlay_on_sdl_event(const SDL_Event *e) {
     if (!g_active || !e) return;
+    if (e->type == SDL_WINDOWEVENT && e->window.event == SDL_WINDOWEVENT_LEAVE) {
+        if (g_hover != -1) { g_hover = -1; g_dirty = 1; }
+        g_mouse_moved = 0;
+        return;
+    }
     if (e->type == SDL_MOUSEMOTION) {
-        if (e->motion.xrel == 0 && e->motion.yrel == 0) return;
+        if (g_capturing) return;
+        if (e->motion.x == g_mouse_x && e->motion.y == g_mouse_y) return;
         g_mouse_x = e->motion.x;
         g_mouse_y = e->motion.y;
         g_mouse_moved = 1;
         return;
     }
     if (e->type == SDL_MOUSEBUTTONDOWN) {
+        if (g_capturing) return;
         g_mouse_x = e->button.x;
         g_mouse_y = e->button.y;
-        if (e->button.button == SDL_BUTTON_LEFT) g_ev_click = 1;
-        else if (e->button.button == SDL_BUTTON_RIGHT) g_ev_rclick = 1;
+        if (e->button.button == SDL_BUTTON_LEFT) {
+            g_click_x = e->button.x;
+            g_click_y = e->button.y;
+            g_ev_click = 1;
+        } else if (e->button.button == SDL_BUTTON_RIGHT) {
+            g_ev_rclick = 1;
+        }
         return;
     }
     if (e->type == SDL_CONTROLLERBUTTONDOWN && g_capturing && g_ctl_mode == 0) {
@@ -575,7 +603,8 @@ int sa_overlay_handle_pause(void) {
     }
     if (g_ev_click) {
         g_ev_click = 0;
-        int hr = mouse_to_row(g_mouse_x, g_mouse_y, n);
+        g_ev_rclick = 0;
+        int hr = mouse_to_row(g_click_x, g_click_y, n);
         if (hr >= 0 && rows[hr].kind != SA_OV_RK_MUTED) {
             g_sel = hr; g_auto_mode = 0; g_dirty = 1;
             return apply_row(rows[g_sel].id, 1);

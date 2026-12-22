@@ -228,6 +228,9 @@ static int handle_event_common(const SDL_Event *e, uint32_t *m, uint32_t *wp, ui
             return 1;
         } else if (e->window.event == SDL_WINDOWEVENT_LEAVE) {
             sa_cursor_on_mouse();
+#ifdef __APPLE__
+            if (sa_is_paused()) sa_overlay_on_sdl_event(e);
+#endif
         } else if (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
             if (sa_window) {
                 int lw = 0, lh = 0; SDL_GetWindowSize(sa_window, &lw, &lh);
@@ -311,7 +314,7 @@ static void LoadIconA_(void) { RET_STD(2, 0x20001); }
 static void LoadCursorA_(void) { RET_STD(2, 0x20002); }
 static int cursor_count, cursor_auto_hidden, cursor_focused = 1;
 static void cursor_apply(void) {
-    int want = (cursor_count >= 0) && (!cursor_auto_hidden || !cursor_focused || sa_is_paused());
+    int want = sa_is_paused() || ((cursor_count >= 0) && (!cursor_auto_hidden || !cursor_focused));
     SDL_ShowCursor(want ? SDL_ENABLE : SDL_DISABLE);
 }
 static void ShowCursor_(void) { cursor_count += ARG(0) ? 1 : -1; cursor_apply(); RET_STD(1, (uint32_t)cursor_count); }
